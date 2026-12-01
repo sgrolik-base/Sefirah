@@ -1,3 +1,4 @@
+using Sefirah.Services;
 using CommunityToolkit.WinUI;
 using Sefirah.Data.AppDatabase.Repository;
 using Sefirah.Data.Models;
@@ -47,6 +48,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
 
     partial void OnPhoneNumberChanged(string oldValue, string newValue)
     {
+        externalCoordinator?.NumberEdited();
         if (string.IsNullOrEmpty(newValue) || ActiveDevice is null)
         {
             DialContact = null;
@@ -83,6 +85,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
         PhoneNumber = string.Empty;
         deviceManager.ActiveDeviceChanged += OnActiveDeviceChanged;
         phoneLineService.LineStatusChanged += OnLineStatusChanged;
+        externalCoordinator.Changed += OnExternalDialStatusChanged;
         callLogRepository.CallLogUpdated += OnCallLogUpdated;
         LoadCallLogs();
         ApplyCallingLineStatus(phoneLineService.LineStatus);
@@ -96,10 +99,10 @@ public sealed partial class CallsPageViewModel : BaseViewModel
 
     private void OnActiveDeviceChanged(object? sender, PairedDevice? activeDevice)
     {
-        OnPropertyChanged(nameof(ActiveDevice));
-
+        externalCoordinator.DeviceChanged(activeDevice?.Id);
         App.MainWindow.DispatcherQueue.EnqueueAsync(() => 
         {
+            OnPropertyChanged(nameof(ActiveDevice));
             LoadCallLogs();
             ClearDialContactVisual();
         });
@@ -233,7 +236,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
 
             case CallingLineStatus.Ready:
                 ShowDialer = true;
-                TryRunPendingAutoDial();
+                externalCoordinator.DeviceReady(ActiveDevice?.Id, ActiveDevice?.CallsTransportDeviceId);
                 break;
         }
     }
@@ -267,46 +270,86 @@ public sealed partial class CallsPageViewModel : BaseViewModel
     public event EventHandler? ExternalDialPrepared;
     private bool externalDialPending;
 
-    // tel: link waiting for the Bluetooth line to become ready (cold start).
-    private string? autoDialNumber;
-    private DateTime autoDialDeadline;
-    private static readonly TimeSpan AutoDialWait = TimeSpan.FromSeconds(60);
+    private bool manualDialInProgress;
+    private bool displayExternalDialStatus;
+    private ExternalDialCoordinator? externalCoordinatorField;
+    private ExternalDialCoordinator externalCoordinator => externalCoordinatorField ??= new ExternalDialCoordinator(
+        TimeProvider.System, (number, device, transport, token) => phoneLineService.DialAsync(number, token, device, transport));
 
-    public void PrepareExternalDial(string number, bool dialImmediately)
+    [ObservableProperty]
+    public partial string DialStatus { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial bool CanCancelExternalDial { get; set; }
+
+    public void PrepareExternalDial(string requestId, string number, bool dialImmediately)
     {
-        ApplySearchQueryAsNumber(number);
-        RequestShowDialer();
-
-        if (!dialImmediately)
-            return;
-
-        if (ShowDialer)
+        if (externalCoordinator.IsBusy || manualDialInProgress)
         {
-            _ = DialAsync();
+            DialStatus = "Another call request is already in progress.";
+            RequestShowDialer();
             return;
         }
-
-        autoDialNumber = PhoneNumber;
-        autoDialDeadline = DateTime.UtcNow + AutoDialWait;
+        PhoneNumber = number;
+        RequestShowDialer();
+        if (dialImmediately && phoneLineService.LineStatus == CallingLineStatus.NotSupported)
+        {
+            displayExternalDialStatus = false;
+            CanCancelExternalDial = false;
+            DialStatus = FormatDialResult(new DialResult(DialOutcome.Unsupported, "Calling is not supported on this platform."));
+            return;
+        }
+        displayExternalDialStatus = true;
+        externalCoordinator.Request(requestId, number, ActiveDevice?.Id,
+            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer);
     }
 
+    private async void OnExternalDialStatusChanged()
+    {
+        try
+        {
+            await App.MainWindow.DispatcherQueue.EnqueueAsync(() =>
+            {
+                if (!displayExternalDialStatus) return;
+                var coordinator = externalCoordinator;
+                CanCancelExternalDial = coordinator.Status == ExternalDialStatus.AwaitingDevice;
+                DialStatus = coordinator.Status switch
+                {
+                    ExternalDialStatus.AwaitingDevice => "Waiting for phone (up to 60 seconds).",
+                    ExternalDialStatus.Cancelled => "Call request cancelled.",
+                    ExternalDialStatus.Expired => "Call request expired; no call was submitted.",
+                    ExternalDialStatus.Submitting => coordinator.RejectedDuringSubmission ? "New link rejected; previous call is still being submitted." : "Submitting call to phone...",
+                    ExternalDialStatus.Prefilled => "Number ready to dial.",
+                    ExternalDialStatus.Rejected => "External link rejected: unsupported or invalid target.",
+                    ExternalDialStatus.Submitted or ExternalDialStatus.Failed => FormatDialResult(coordinator.Result),
+                    _ => string.Empty
+                };
+            });
+        }
+        catch (Exception ex) { Logger.Warn("Unable to update call status", ex); }
+    }
+
+    public void ShowInvalidExternalDial(ExternalActivation activation)
+    {
+        if (manualDialInProgress)
+        {
+            DialStatus = "New link rejected; previous call is still being submitted.";
+            RequestShowDialer();
+            return;
+        }
+        displayExternalDialStatus = true;
+        externalCoordinator.RejectActivation(activation);
+        RequestShowDialer();
+    }
+    private static string FormatDialResult(DialResult? result) => result is null ? "Call result unavailable." :
+        $"{result.Outcome}: {result.Message}{(result.Code is null ? "" : $" ({result.Code})")}";
+
+    public void CancelExternalDial() => externalCoordinator.Cancel();
     /// <summary>Asks the page to show the dialer pane (matters in narrow layout).</summary>
     public void RequestShowDialer()
     {
         externalDialPending = true;
         ExternalDialPrepared?.Invoke(this, EventArgs.Empty);
-    }
-
-    private void TryRunPendingAutoDial()
-    {
-        var number = autoDialNumber;
-        autoDialNumber = null;
-
-        // Only dial the number from the link, and only if it is still recent and unchanged.
-        if (number is null || DateTime.UtcNow > autoDialDeadline || number != PhoneNumber)
-            return;
-
-        _ = DialAsync();
     }
 
     public bool ConsumeExternalDialPending()
@@ -333,9 +376,29 @@ public sealed partial class CallsPageViewModel : BaseViewModel
         var number = PhoneNumberUtils.CleanDialInput(PhoneNumber);
         if (string.IsNullOrEmpty(number)) return;
 
-        await phoneLineService.DialAsync(number);
+        await SubmitManualDialAsync(number);
     }
 
+    private async Task SubmitManualDialAsync(string number, bool fromHistory = false)
+    {
+        if (fromHistory) RequestShowDialer();
+        if (manualDialInProgress || externalCoordinator.IsBusy)
+        {
+            DialStatus = "Another call request is already in progress.";
+            return;
+        }
+        manualDialInProgress = true;
+        displayExternalDialStatus = false;
+        CanCancelExternalDial = false;
+        if (fromHistory)
+        {
+            ClearDialContactVisual();
+            PhoneNumber = number;
+        }
+        try { DialStatus = FormatDialResult(await phoneLineService.DialAsync(number)); }
+        catch (Exception ex) { DialStatus = $"ApiError: Phone API failed. ({ex.HResult:X8})"; }
+        finally { manualDialInProgress = false; }
+    }
     public void ToggleSelectingCallLog(CallLog callLog)
     {
         if (SelectedCallLog == callLog)
@@ -357,7 +420,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
         var number = callLog.CallContact.Address;
         if (string.IsNullOrWhiteSpace(number)) return;
 
-        await phoneLineService.DialAsync(number);
+        await SubmitManualDialAsync(number, fromHistory: true);
     }
 
     [RelayCommand]

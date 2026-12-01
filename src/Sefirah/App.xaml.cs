@@ -2,6 +2,7 @@ using CommunityToolkit.WinUI;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.Windows.AppLifecycle;
 using Sefirah.Helpers;
+using Sefirah.Services;
 using Sefirah.Utils;
 using Sefirah.ViewModels;
 using Sefirah.Views;
@@ -187,11 +188,24 @@ public partial class App : Application
         var link = ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString);
         if (link is not null)
         {
-            PendingExternalLink = link;
+            PendingExternalLink.Replace(link, false);
             TryApplyPendingExternalLink();
             return;
         }
 
+        if (protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase))
+        {
+            PendingExternalLink.Replace(null, true);
+            TryApplyPendingExternalLink();
+            return;
+        }
+        if (protocolArgs.Uri.Scheme.Equals("sms", StringComparison.OrdinalIgnoreCase) || protocolArgs.Uri.Scheme.Equals("smsto", StringComparison.OrdinalIgnoreCase))
+        {
+            PendingExternalLink.Replace(null, true);
+            TryApplyPendingExternalLink();
+            return;
+        }
+        if (!ExternalLinkParser.IsMirroringUri(protocolArgs.Uri)) return;
         var package = protocolArgs.Uri.Host;
         if (string.IsNullOrEmpty(package)) return;
         var screenMirror = Ioc.Default.GetRequiredService<IScreenMirrorService>();
@@ -205,7 +219,7 @@ public partial class App : Application
             switch (activatedEventArgs.Data)
             {
                 case ProtocolActivatedEventArgs protocolArgs:
-                    if (ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString) is not null)
+                    if (ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString) is not null || protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase))
                         ShowMainWindow();
                     HandleProtocolActivationArgs(protocolArgs);
                     break;
@@ -231,17 +245,21 @@ public partial class App : Application
 #endif
 
     /// <summary>tel:/sms: link waiting until the main page exists. Kept in memory only.</summary>
-    private static ExternalLink? PendingExternalLink;
+    private static readonly PendingExternalActivation PendingExternalLink = new();
 
     /// <summary>Prefills the dialer or a new SMS draft from a pending link. Never calls or sends.</summary>
     public static void TryApplyPendingExternalLink()
     {
-        if (PendingExternalLink is not { } link)
+        if (MainWindow?.Content is not Frame { Content: MainPage mainPage }) return;
+        var activation = PendingExternalLink.Take();
+        if (activation is null) return;
+        if (activation.IsRejection)
+        {
+            Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowInvalidExternalDial(activation);
+            mainPage.NavigateToPage("Calls");
             return;
-        if (MainWindow?.Content is not Frame { Content: MainPage mainPage })
-            return;
-
-        PendingExternalLink = null;
+        }
+        var link = activation.Link!;
         if (link.IsSms)
         {
             Ioc.Default.GetRequiredService<MessagesViewModel>().PrepareExternalDraft(link.Numbers, link.Body);
@@ -250,7 +268,7 @@ public partial class App : Application
         else
         {
             var dialImmediately = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.AutoDialTelLinks;
-            Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(link.Numbers[0], dialImmediately);
+            Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(activation.Id, link.Numbers[0], dialImmediately);
             mainPage.NavigateToPage("Calls");
         }
     }

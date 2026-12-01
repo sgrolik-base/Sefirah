@@ -295,6 +295,8 @@ public sealed partial class CallsPage : Page
         ContactsFlyout.Hide();
     }
 
+    private void CancelExternalDial_Click(object sender, RoutedEventArgs e) => ViewModel.CancelExternalDial();
+
     private async void DialButton_Click(object sender, RoutedEventArgs e)
     {
         await ViewModel.DialAsync();
