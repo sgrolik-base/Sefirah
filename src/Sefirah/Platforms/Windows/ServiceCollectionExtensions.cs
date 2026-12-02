@@ -48,6 +48,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<BluetoothRadioManager>();
         services.AddSingleton<IBluetoothPairingService, BluetoothPairingService>();
         services.AddSingleton<BluetoothPairingService>(sp => (BluetoothPairingService)sp.GetRequiredService<IBluetoothPairingService>());
+        services.AddSingleton<Sefirah.Services.Integrations.HubSpot.IHubSpotCredentialStore, HubSpotCredentialStore>();
         return services;
     }
 

@@ -2,6 +2,7 @@ using CommunityToolkit.WinUI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml.Input;
 using Sefirah.Data.Models;
+using Sefirah.Services;
 using Sefirah.Utils;
 using Sefirah.ViewModels;
 using Windows.System;
@@ -296,6 +297,8 @@ public sealed partial class CallsPage : Page
     }
 
     private void CancelExternalDial_Click(object sender, RoutedEventArgs e) => ViewModel.CancelExternalDial();
+    private async void OpenContactInCrm_Click(object sender, RoutedEventArgs e) => await ViewModel.OpenContactInCrmAsync();
+    private void ContactContextChoice_SelectionChanged(object sender, SelectionChangedEventArgs e) => ViewModel.ChooseContactContext(ContactContextChoice.SelectedItem as ContactContext);
 
     private async void DialButton_Click(object sender, RoutedEventArgs e)
     {
@@ -360,6 +363,34 @@ public sealed partial class CallsPage : Page
             return;
         }
         await ViewModel.DialSelectedCallLogAsync(callLog);
+    }
+
+    private bool isOpeningCallWriteDialog;
+
+    private async void CallLogItemWriteButton_Click(object sender, RoutedEventArgs e)
+    {
+        // One dialog at a time: the contact lookup can take a while and WinUI allows only one open ContentDialog.
+        if (isOpeningCallWriteDialog || sender is not Button { Tag: CallLog callLog } button || ViewModel.ActiveDevice is not { } device)
+        {
+            return;
+        }
+        isOpeningCallWriteDialog = true;
+        button.IsEnabled = false;
+        try
+        {
+            var dialog = await Sefirah.Dialogs.CallWriteDialog.CreateAsync(device.Id, callLog);
+            await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            // async void: an escaping exception would end the app. Type only; messages may echo personal data.
+            Ioc.Default.GetRequiredService<ILogger>().LogWarning("Call write dialog failed ({Error})", ex.GetType().Name);
+        }
+        finally
+        {
+            button.IsEnabled = true;
+            isOpeningCallWriteDialog = false;
+        }
     }
 
     private void DialZeroButton_Click(object sender, RoutedEventArgs e)

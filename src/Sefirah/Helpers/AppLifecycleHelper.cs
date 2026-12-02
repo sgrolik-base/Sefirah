@@ -7,7 +7,10 @@ using Sefirah.Platforms.Windows;
 using Sefirah.Platforms.Desktop;
 #endif
 using Sefirah.Services;
+using Sefirah.Services.Integrations;
+using Sefirah.Services.Integrations.HubSpot;
 using Sefirah.Services.Transfer;
+using Sefirah.Services.Integrations.GoogleContacts;
 using Sefirah.Services.Settings;
 using Sefirah.Services.Socket;
 using Sefirah.Utils;
@@ -138,6 +141,26 @@ public static class AppLifecycleHelper
                 .AddSingleton<Lazy<IMessageHandler>>(sp => new Lazy<IMessageHandler>(() => sp.GetRequiredService<IMessageHandler>()))
                 .AddSingleton<IAdbService, AdbService>()
                 .AddSingleton<IScreenMirrorService, ScreenMirrorService>()
+                .AddSingleton(_ => new ContactContextStore(TimeProvider.System))
+                .AddGoogleContacts()
+                // Call-event outbox (F09). No sink is registered: nothing is sent anywhere until an integration is configured.
+                .AddSingleton(sp =>
+                {
+                    var outbox = new CallOutbox(Path.Combine(ApplicationData.Current.LocalFolder.Path, "Integrations", "call-outbox.json"));
+                    // Path and exception type only, never file content (it holds phone numbers).
+                    if (outbox.CorruptBackupPath is not null)
+                        sp.GetRequiredService<ILogger>().LogWarning("Call outbox file was unreadable; kept a copy at {Path}. New call events will be reconciled before any send.", outbox.CorruptBackupPath);
+                    if (outbox.LoadError is not null)
+                        sp.GetRequiredService<ILogger>().LogWarning("Call outbox file could not be opened ({Error}); it is left untouched and the load is retried before each use.", outbox.LoadError);
+                    return outbox;
+                })
+                // Confirmed CRM write of call outcomes (F10). Off until the user saves a HubSpot token (IHubSpotCredentialStore is
+                // empty by default); nothing is queued or sent without an explicit confirmation in the call write dialog.
+                .AddSingleton<IHubSpotHttp, HttpClientHubSpotHttp>()
+                .AddSingleton(sp => new CallWriteStore(Path.Combine(ApplicationData.Current.LocalFolder.Path, "Integrations", "call-writes.json")))
+                .AddSingleton(sp => new HubSpotCallSink(sp.GetRequiredService<IHubSpotHttp>(), sp.GetRequiredService<IHubSpotCredentialStore>(), sp.GetRequiredService<CallWriteStore>()))
+                .AddSingleton(sp => new HubSpotContactLookup(sp.GetRequiredService<IHubSpotHttp>(), sp.GetRequiredService<IHubSpotCredentialStore>()))
+                .AddSingleton(sp => new CallWriteService(sp.GetRequiredService<CallOutbox>(), sp.GetRequiredService<CallWriteStore>(), sp.GetRequiredService<HubSpotCallSink>()))
 
                 // ViewModels
                 .AddSingleton<MainPageViewModel>()

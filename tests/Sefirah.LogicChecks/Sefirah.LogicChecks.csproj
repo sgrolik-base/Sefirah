@@ -9,5 +9,23 @@
     <Compile Include="../../src/Sefirah/Services/DialSubmission.cs" Link="DialSubmission.cs" />
     <Compile Include="../../src/Sefirah/Services/PendingExternalActivation.cs" Link="PendingExternalActivation.cs" />
     <Compile Include="../../src/Sefirah/Services/ExternalDialCoordinator.cs" Link="ExternalDialCoordinator.cs" />
+    <Compile Include="../../src/Sefirah/Data/Models/DialRequest.cs" Link="DialRequest.cs" />
+    <Compile Include="../../src/Sefirah/Utils/DialRequestParser.cs" Link="DialRequestParser.cs" />
+    <Compile Include="../../src/Sefirah/Services/ContactContextStore.cs" Link="ContactContextStore.cs" />
+    <Compile Include="../../src/Sefirah/Services/ExternalDialDispatch.cs" Link="ExternalDialDispatch.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/GoogleContacts/*.cs" Exclude="../../src/Sefirah/Services/Integrations/GoogleContacts/*.Platform.cs" LinkBase="GoogleContacts" />
+    <Compile Include="../../src/Sefirah/Data/Models/CallEvent.cs" Link="CallEvent.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/CallOutbox.cs" Link="CallOutbox.cs" />
+    <Compile Include="../../src/Sefirah/Utils/ExportRetention.cs" Link="ExportRetention.cs" />
+    <Compile Include="../../src/Sefirah/Utils/CsvSafety.cs" Link="CsvSafety.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/CallWriteDraft.cs" Link="CallWriteDraft.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/CallWriteStore.cs" Link="CallWriteStore.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/CallWriteService.cs" Link="CallWriteService.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/CompassNoteFormatter.cs" Link="CompassNoteFormatter.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/HubSpot/HubSpotContracts.cs" Link="HubSpotContracts.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/HubSpot/HubSpotCallSink.cs" Link="HubSpotCallSink.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs" Link="HubSpotContactLookup.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/HubSpot/HubSpotAccountVerifier.cs" Link="HubSpotAccountVerifier.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/DialContextAdapter.cs" Link="DialContextAdapter.cs" />
   </ItemGroup>
 </Project>

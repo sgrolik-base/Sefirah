@@ -1,7 +1,13 @@
+using Sefirah.Data.Models;
+
 namespace Sefirah.Utils;
 
 /// <summary>A tel: or sms: link opened from Windows.</summary>
-public sealed record ExternalLink(bool IsSms, IReadOnlyList<string> Numbers, string? Body);
+public sealed record ExternalLink(bool IsSms, IReadOnlyList<string> Numbers, string? Body)
+{
+    /// <summary>Set when the call came from a validated sefirah:dial DialRequest v1.</summary>
+    public DialRequestV1? DialRequest { get; init; }
+}
 
 public static class ExternalLinkParser
 {

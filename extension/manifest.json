@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Sefirah – volání z CRM",
+  "version": "0.1.0",
+  "description": "Přidá akci „Volat přes Sefirah“ k telefonním číslům v HubSpotu a Compassu. Neověřeno na živém portálu.",
+  "permissions": [],
+  "host_permissions": [
+    "https://app.hubspot.com/*",
+    "https://app-eu1.hubspot.com/*",
+    "https://compass.basetools.cz/*"
+  ],
+  "background": { "service_worker": "src/background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://app.hubspot.com/*", "https://app-eu1.hubspot.com/*"],
+      "js": ["src/dialrequest.js", "src/adapters/hubspot.js", "src/content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://compass.basetools.cz/*"],
+      "js": ["src/dialrequest.js", "src/adapters/compass.js", "src/content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

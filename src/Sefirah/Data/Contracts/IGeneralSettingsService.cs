@@ -20,9 +20,24 @@ public interface IGeneralSettingsService : IBaseSettingsService, INotifyProperty
     bool AutoDialTelLinks { get; set; }
 
     /// <summary>
+    /// Gets or sets whether sefirah:dial requests (HubSpot/Compass context) are accepted. Off by default.
+    /// </summary>
+    bool AcceptCrmDialRequests { get; set; }
+
+    /// <summary>
+    /// Ids of accepted DialRequests with their expiry ("id:expUnix|..."), kept at most 5 minutes so a replay cannot dial after a restart.
+    /// </summary>
+    string RecentDialRequests { get; set; }
+
+    /// <summary>
     /// Gets or sets whether the call history is exported to Documents\Sefirah\call-log.json/.csv.
     /// </summary>
     bool ExportCallLog { get; set; }
+
+    /// <summary>
+    /// Gets or sets how many days of call history the export and finished (Done/Failed) outbox entries keep. 0 = keep (no purge).
+    /// </summary>
+    int CallLogRetentionDays { get; set; }
 
     /// <summary>
     /// Gets or sets the theme for the application.

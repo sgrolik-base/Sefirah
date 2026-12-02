@@ -185,6 +185,16 @@ public partial class App : Application
     /// <summary>Handles tel:/sms: links, otherwise parses sefirah://&lt;package&gt; and launches scrcpy for that package.</summary>
     private static async void HandleProtocolActivationArgs(ProtocolActivatedEventArgs protocolArgs)
     {
+        // DialRequest v1 (sefirah:dial?...) is checked first so it never falls through to scrcpy mirroring.
+        if (DialRequestParser.IsDialRequestUri(protocolArgs.Uri.OriginalString))
+        {
+            var parsed = DialRequestParser.Parse(protocolArgs.Uri.OriginalString, DateTimeOffset.UtcNow);
+            if (parsed.Request is { } request)
+                QueueExternalLink(new ExternalLink(false, [request.Number], null) { DialRequest = request }, false);
+            else
+                QueueExternalLink(null, true);
+            return;
+        }
         var link = ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString);
         if (link is not null)
         {
@@ -216,7 +226,7 @@ public partial class App : Application
             switch (activatedEventArgs.Data)
             {
                 case ProtocolActivatedEventArgs protocolArgs:
-                    if (ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString) is not null || protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase))
+                    if (ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString) is not null || protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase) || DialRequestParser.IsDialRequestUri(protocolArgs.Uri.OriginalString))
                         ShowMainWindow();
                     HandleProtocolActivationArgs(protocolArgs);
                     break;
@@ -246,6 +256,7 @@ public partial class App : Application
     private static bool externalDecisionOpen;
     private static int rejectedExternalLinks;
     private static long externalGeneration;
+    private static DialRequestReplayGuard? dialRequestReplay;
 
     private static void QueueExternalLink(ExternalLink? link, bool rejection)
     {
@@ -286,15 +297,29 @@ public partial class App : Application
                 {
                     // A queued request must never be delayed by a dialog or a previous call.
                     var call = Ioc.Default.GetService<ICallFeature>();
-                    if (modalWasShown || callDispatched || call?.PrimaryCall is not null || call?.SecondaryCall is not null ||
-                        DateTimeOffset.UtcNow - activation.ReceivedAt >= TimeSpan.FromSeconds(60))
+                    var generalSettings = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService;
+                    dialRequestReplay ??= new DialRequestReplayGuard(() => generalSettings.RecentDialRequests, value => generalSettings.RecentDialRequests = value);
+                    var now = DateTimeOffset.UtcNow;
+                    var decision = ExternalDialDispatch.Decide(activation, now,
+                        modalWasShown || callDispatched || call?.PrimaryCall is not null || call?.SecondaryCall is not null,
+                        generalSettings.AcceptCrmDialRequests, dialRequestReplay);
+                    if (decision.Kind == ExternalDialDispatchKind.Drop)
                     {
                         rejectedExternalLinks++;
                         continue;
                     }
+                    if (decision.Kind != ExternalDialDispatchKind.Dispatch)
+                    {
+                        Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowExternalDialMessage(decision.Kind == ExternalDialDispatchKind.Disabled
+                            ? "Volání z CRM (sefirah:dial) je vypnuté. Zapněte ho v Nastavení → General."
+                            : "Tento požadavek už byl zpracován; číslo ani kontakt se nemění a hovor se znovu nevytáčí.");
+                        mainPage.NavigateToPage("Calls");
+                        continue;
+                    }
                     callDispatched = true;
-                    var dialImmediately = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.AutoDialTelLinks;
-                    Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(activation.Id, link.Numbers[0], dialImmediately, DateTimeOffset.UtcNow - activation.ReceivedAt);
+                    var dialImmediately = generalSettings.AutoDialTelLinks;
+                    // A DialRequest keys the coordinator by its requestId and never waits past its own expiry.
+                    Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(decision.RequestId!, link.Numbers[0], dialImmediately, now - activation.ReceivedAt, link.DialRequest, decision.ExpiresAt);
                     mainPage.NavigateToPage("Calls");
                     continue;
                 }

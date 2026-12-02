@@ -1,9 +1,11 @@
 using Sefirah.Services;
+using Sefirah.Services.Integrations;
 using CommunityToolkit.WinUI;
 using Sefirah.Data.AppDatabase.Repository;
 using Sefirah.Data.Models;
 using Sefirah.Dialogs;
 using Sefirah.Utils;
+using Windows.System;
 
 namespace Sefirah.ViewModels;
 
@@ -15,6 +17,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
     private readonly IDeviceManager deviceManager = Ioc.Default.GetRequiredService<IDeviceManager>();
     private readonly CallLogRepository callLogRepository = Ioc.Default.GetRequiredService<CallLogRepository>();
     private readonly ContactRepository contactRepository = Ioc.Default.GetRequiredService<ContactRepository>();
+    private readonly ContactContextStore contactContextStore = Ioc.Default.GetRequiredService<ContactContextStore>();
     #endregion
 
     public ObservableCollection<CallLog> CallLogs { get; } = [];
@@ -49,6 +52,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
     partial void OnPhoneNumberChanged(string oldValue, string newValue)
     {
         externalCoordinator?.NumberEdited();
+        UpdateContactContext(newValue);
         if (string.IsNullOrEmpty(newValue) || ActiveDevice is null)
         {
             DialContact = null;
@@ -149,12 +153,46 @@ public sealed partial class CallsPageViewModel : BaseViewModel
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(2), cts.Token);
-            if (!Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.ExportCallLog)
+            var settings = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService;
+            var retentionDays = ExportRetention.Normalize(settings.CallLogRetentionDays);
+            if (retentionDays > 0)
+            {
+                // Explicit retention only: purges export files (all of them when export is off, stale ones otherwise) and old
+                // Done outbox entries. Each step is isolated so a locked file never skips the export below.
+                var exportEnabled = settings.ExportCallLog;
+                try
+                {
+                    await Task.Run(() => ExportRetention.PurgeExportFiles(CallLogExporter.ExportFolder, retentionDays, DateTimeOffset.UtcNow, exportEnabled));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Logger.Warn("Call history export retention purge failed", ex);
+                }
+                try
+                {
+                    await Ioc.Default.GetRequiredService<CallOutbox>().PurgeDoneAsync(retentionDays);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Logger.Warn("Call outbox retention purge failed", ex);
+                }
+                try
+                {
+                    // After the outbox purge: confirmations of purged calls lose number, name and note.
+                    Ioc.Default.GetRequiredService<CallWriteService>().PurgeConfirmations(retentionDays);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CallWriteStoreException)
+                {
+                    Logger.Warn("Call write confirmations retention purge failed", ex);
+                }
+            }
+
+            if (!settings.ExportCallLog)
                 return;
 
             var snapshot = CallLogs.ToList();
             var deviceName = ActiveDevice?.Name ?? string.Empty;
-            await Task.Run(() => CallLogExporter.ExportAsync(deviceName, snapshot));
+            await Task.Run(() => CallLogExporter.ExportAsync(deviceName, snapshot, retentionDays));
         }
         catch (OperationCanceledException)
         {
@@ -283,7 +321,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
     [ObservableProperty]
     public partial bool CanCancelExternalDial { get; set; }
 
-    public void PrepareExternalDial(string requestId, string number, bool dialImmediately, TimeSpan? queuedFor = null)
+    public void PrepareExternalDial(string requestId, string number, bool dialImmediately, TimeSpan? queuedFor = null, DialRequestV1? dialRequest = null, DateTimeOffset? expiresAt = null)
     {
         if (externalCoordinator.IsBusy || manualDialInProgress)
         {
@@ -291,7 +329,15 @@ public sealed partial class CallsPageViewModel : BaseViewModel
             RequestShowDialer();
             return;
         }
+        // A request id that was already handled changes nothing: not the number, not the shown context.
+        if (externalCoordinator.HasSeen(requestId))
+        {
+            ShowExternalDialMessage("Tento požadavek už byl zpracován; číslo ani kontakt se nemění a hovor se znovu nevytáčí.");
+            return;
+        }
+        ClearDialContactContext();
         PhoneNumber = number;
+        UpdateContactContext(number);
         RequestShowDialer();
         if (dialImmediately && phoneLineService.LineStatus == CallingLineStatus.NotSupported)
         {
@@ -301,8 +347,76 @@ public sealed partial class CallsPageViewModel : BaseViewModel
             return;
         }
         displayExternalDialStatus = true;
-        externalCoordinator.Request(requestId, number, ActiveDevice?.Id,
-            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer, queuedFor);
+        if (!externalCoordinator.Request(requestId, number, ActiveDevice?.Id,
+            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer, queuedFor, expiresAt))
+        {
+            CanCancelExternalDial = false;
+            DialStatus = "Tento požadavek už byl zpracován; hovor se znovu nevytáčí.";
+            return;
+        }
+        // Context from an accepted request wins over older context for the same number (shown as unverified).
+        if (dialRequest is not null)
+        {
+            contactContextStore.Remember(dialRequest);
+            UpdateContactContext(number);
+            RefreshDialContactContext(number);
+        }
+    }
+
+    [ObservableProperty]
+    public partial string ContactContextLabel { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial bool HasContactContext { get; set; }
+
+    [ObservableProperty]
+    public partial bool CanOpenContactInCrm { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasContactContextChoice { get; set; }
+
+    public ObservableCollection<ContactContext> ContactContextCandidates { get; } = [];
+
+    /// <summary>Stored context for a typed number is only offered as a choice; none means number only.</summary>
+    private void UpdateContactContext(string? number)
+    {
+        var current = contactContextStore.Current;
+        if (current is null || !PhoneNumberUtils.IsMatch(current.Number, number))
+        {
+            var resolution = contactContextStore.Resolve(number);
+            ContactContextCandidates.Clear();
+            if (resolution.Match != ContactContextMatch.None)
+                foreach (var candidate in resolution.Candidates) ContactContextCandidates.Add(candidate);
+        }
+        else
+        {
+            ContactContextCandidates.Clear();
+        }
+        ShowContactContext(contactContextStore.Current);
+    }
+
+    public void ChooseContactContext(ContactContext? context)
+    {
+        if (context is null || !contactContextStore.Choose(context)) return;
+        ContactContextCandidates.Clear();
+        ShowContactContext(context);
+        RefreshDialContactContext(PhoneNumber);
+    }
+
+    private void ShowContactContext(ContactContext? context)
+    {
+        HasContactContextChoice = ContactContextCandidates.Count > 0;
+        HasContactContext = context is not null;
+        ContactContextLabel = context?.Label ?? string.Empty;
+        CanOpenContactInCrm = context is not null && contactContextStore.GetOpenUrl(context) is not null;
+    }
+
+    /// <summary>Opens the record only through an allowlisted https URL, re-checked at click time.</summary>
+    public async Task OpenContactInCrmAsync()
+    {
+        if (contactContextStore.Current is not { } context || contactContextStore.GetOpenUrl(context) is not { } url) return;
+        try { await Launcher.LaunchUriAsync(url); }
+        catch (Exception ex) { Logger.Warn("Unable to open CRM record", ex); }
     }
 
     private async void OnExternalDialStatusChanged()
@@ -346,6 +460,15 @@ public sealed partial class CallsPageViewModel : BaseViewModel
         $"{result.Outcome}: {result.Message}{(result.Code is null ? "" : $" ({result.Code})")}";
 
     public void CancelExternalDial() => externalCoordinator.Cancel();
+
+    public void ShowExternalDialMessage(string message)
+    {
+        if (externalCoordinator.IsBusy || manualDialInProgress) return;
+        displayExternalDialStatus = false;
+        CanCancelExternalDial = false;
+        DialStatus = message;
+        RequestShowDialer();
+    }
     /// <summary>Asks the page to show the dialer pane (matters in narrow layout).</summary>
     public void RequestShowDialer()
     {
@@ -396,6 +519,9 @@ public sealed partial class CallsPageViewModel : BaseViewModel
             ClearDialContactVisual();
             PhoneNumber = number;
         }
+        // A new dial: the previous person's Google context is dropped unless the dialer shows a context for this number
+        // (e.g. a prefilled DialRequest dialed with the Dial button).
+        RefreshDialContactContext(number);
         try { DialStatus = FormatDialResult(await phoneLineService.DialAsync(number)); }
         catch (Exception ex) { DialStatus = $"ApiError: Phone API failed. ({ex.HResult:X8})"; }
         finally { manualDialInProgress = false; }

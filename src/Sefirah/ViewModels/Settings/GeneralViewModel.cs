@@ -154,6 +154,19 @@ public sealed partial class GeneralViewModel : BaseViewModel
         }
     }
 
+    public bool AcceptCrmDialRequests
+    {
+        get => UserSettingsService.GeneralSettingsService.AcceptCrmDialRequests;
+        set
+        {
+            if (value != UserSettingsService.GeneralSettingsService.AcceptCrmDialRequests)
+            {
+                UserSettingsService.GeneralSettingsService.AcceptCrmDialRequests = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
     public bool AutoDialTelLinks
     {
         get => UserSettingsService.GeneralSettingsService.AutoDialTelLinks;
@@ -181,6 +194,105 @@ public sealed partial class GeneralViewModel : BaseViewModel
     }
 
     public string CallLogExportFolder => CallLogExporter.ExportFolder;
+
+    public Dictionary<int, string> CallLogRetentionTypes { get; } = new()
+    {
+        { 0, "Keep (no purge)" },
+        { 30, "30 days" },
+        { 90, "90 days" },
+        { 365, "365 days" }
+    };
+
+    private string selectedCallLogRetention;
+    public string SelectedCallLogRetention
+    {
+        get => selectedCallLogRetention;
+        set
+        {
+            // The ComboBox can push back null or an unmatched value; ignore anything that is not one of the options.
+            if (value is null || !CallLogRetentionTypes.ContainsValue(value))
+                return;
+            if (SetProperty(ref selectedCallLogRetention, value))
+                UserSettingsService.GeneralSettingsService.CallLogRetentionDays = CallLogRetentionTypes.First(t => t.Value == value).Key;
+        }
+    }
+
+    // HubSpot call write (F10): off until a token is saved here. The token goes only to the platform credential store.
+    private readonly Sefirah.Services.Integrations.HubSpot.IHubSpotCredentialStore hubSpotCredentials = Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.HubSpot.IHubSpotCredentialStore>();
+
+    public bool HubSpotSupported => hubSpotCredentials.IsSupported;
+
+    private string hubSpotPortalId = string.Empty;
+    public string HubSpotPortalId
+    {
+        get => hubSpotPortalId;
+        set => SetProperty(ref hubSpotPortalId, value?.Trim() ?? string.Empty);
+    }
+
+    private string hubSpotToken = string.Empty;
+    public string HubSpotToken
+    {
+        get => hubSpotToken;
+        set => SetProperty(ref hubSpotToken, value ?? string.Empty);
+    }
+
+    private string? hubSpotMessage;
+    public string HubSpotStatus
+    {
+        get
+        {
+            if (hubSpotMessage is not null)
+                return hubSpotMessage;
+            if (!hubSpotCredentials.IsSupported)
+                return "V této verzi aplikace není zápis do HubSpotu dostupný.";
+            return Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.HubSpot.HubSpotCallSink>().State switch
+            {
+                Sefirah.Services.Integrations.HubSpot.HubSpotConnectionState.Ready => $"Připojeno k portálu {hubSpotCredentials.Get()?.PortalId}. Zápis proběhne jen po potvrzení návrhu u hovoru.",
+                Sefirah.Services.Integrations.HubSpot.HubSpotConnectionState.NeedsReconnect => "HubSpot odmítl token. Zadejte nový.",
+                _ => "Nepřipojeno – zápis hovorů do HubSpotu je vypnutý."
+            };
+        }
+    }
+
+    private bool savingHubSpot;
+
+    // The portal id is read from HubSpot for the token (read-only account-info request); a typed value is only checked against it.
+    public async void SaveHubSpot()
+    {
+        if (savingHubSpot)
+            return;
+        savingHubSpot = true;
+        hubSpotMessage = "Ověřuji token u HubSpotu…";
+        OnPropertyChanged(nameof(HubSpotStatus));
+        var token = HubSpotToken;
+        HubSpotToken = string.Empty;
+        try
+        {
+            var result = await Sefirah.Services.Integrations.HubSpot.HubSpotAccountVerifier.VerifyAndSaveAsync(
+                Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.HubSpot.IHubSpotHttp>(), hubSpotCredentials, HubSpotPortalId, token, CancellationToken.None);
+            hubSpotMessage = result.Saved ? null : result.Message;
+            if (result.Saved)
+                HubSpotPortalId = hubSpotCredentials.Get()?.PortalId ?? string.Empty;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning("HubSpot credential could not be stored ({Error})", ex.GetType().Name); // type only, never the token
+            hubSpotMessage = "Token se nepodařilo uložit.";
+        }
+        finally
+        {
+            savingHubSpot = false;
+            OnPropertyChanged(nameof(HubSpotStatus));
+        }
+    }
+
+    public void DisconnectHubSpot()
+    {
+        hubSpotMessage = null;
+        hubSpotCredentials.Clear();
+        HubSpotToken = string.Empty;
+        OnPropertyChanged(nameof(HubSpotStatus));
+    }
 
     private LocalDeviceEntity? localDevice;
 
@@ -290,6 +402,7 @@ public sealed partial class GeneralViewModel : BaseViewModel
         selectedBackdropMaterial = BackdropMaterialTypes[BackdropMaterial];
         selectedStartupType = StartupTypes[StartupOption];
         selectedStartScreen = StartScreenTypes[UserSettingsService.GeneralSettingsService.StartScreen];
+        selectedCallLogRetention = CallLogRetentionTypes[ExportRetention.Normalize(UserSettingsService.GeneralSettingsService.CallLogRetentionDays)];
         selectedStorageMountPreference = StorageMountPreferenceTypes[StorageMountPreference];
         selectedAppLanguageIndex = AppLanguageHelper.SupportedLanguages.IndexOf(AppLanguageHelper.PreferredLanguage);
         // Load initial local device name

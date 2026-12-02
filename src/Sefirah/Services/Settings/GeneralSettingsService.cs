@@ -34,9 +34,28 @@ internal sealed partial class GeneralSettingsService : BaseObservableJsonSetting
         set => Set(value);
     }
 
+    public bool AcceptCrmDialRequests
+    {
+        get => Get(false);
+        set => Set(value);
+    }
+
+    public string RecentDialRequests
+    {
+        get => Get(string.Empty);
+        set => Set(value);
+    }
+
     public bool ExportCallLog
     {
         get => Get(true);
+        set => Set(value);
+    }
+
+    public int CallLogRetentionDays
+    {
+        // A hand-edited value outside 0/30/90/365 is treated as 0 = keep.
+        get => Sefirah.Utils.ExportRetention.Normalize(Get(0));
         set => Set(value);
     }
 

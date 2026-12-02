@@ -16,13 +16,16 @@ public static class CallLogExporter
 
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
-    public static async Task ExportAsync(string deviceName, IReadOnlyList<CallLog> logs)
+    /// <param name="retentionDays">Calls older than this many days are left out of the export; 0 keeps all.</param>
+    public static async Task ExportAsync(string deviceName, IReadOnlyList<CallLog> logs, int retentionDays = 0)
     {
         await Gate.WaitAsync().ConfigureAwait(false);
         try
         {
             Directory.CreateDirectory(ExportFolder);
+            var now = DateTimeOffset.UtcNow;
             var rows = logs
+                .Where(l => !ExportRetention.IsExpired(DateTimeOffset.FromUnixTimeMilliseconds(l.TimestampMillis), retentionDays, now))
                 .OrderByDescending(l => l.TimestampMillis)
                 .Select(l => new CallLogExportRow(
                     l.CallLogId,
@@ -81,7 +84,7 @@ public static class CallLogExporter
               .Append(r.Connected ? "true" : "false").Append(',')
               .Append(r.DurationSeconds).Append(',')
               .Append(Csv(r.Number)).Append(',')
-              .Append(Csv(r.ContactName)).AppendLine();
+              .Append(CsvSafety.Cell(r.ContactName)).AppendLine();
         }
         return sb.ToString();
     }

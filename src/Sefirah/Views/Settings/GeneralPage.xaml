@@ -69,12 +69,75 @@
                     <ToggleSwitch IsOn="{x:Bind ViewModel.AutoDialTelLinks, Mode=TwoWay}" />
                 </wuc:SettingsCard>
 
+                <!--  sefirah:dial requests from HubSpot/Compass -->
+                <wuc:SettingsCard Description="Přijímat odkazy sefirah:dial s kontextem kontaktu (HubSpot, Compass). Odkaz může otevřít jakákoli stránka; vypnuto = takové odkazy se odmítnou." Header="Volání z CRM (sefirah:dial)">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE717;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <ToggleSwitch IsOn="{x:Bind ViewModel.AcceptCrmDialRequests, Mode=TwoWay}" />
+                </wuc:SettingsCard>
+
                 <!--  Call history export -->
                 <wuc:SettingsCard Description="{x:Bind ViewModel.CallLogExportFolder}" Header="Export call history (call-log.json / .csv)">
                     <wuc:SettingsCard.HeaderIcon>
                         <FontIcon Glyph="&#xEDE1;" />
                     </wuc:SettingsCard.HeaderIcon>
                     <ToggleSwitch IsOn="{x:Bind ViewModel.ExportCallLog, Mode=TwoWay}" />
+                </wuc:SettingsCard>
+
+                <!--  Google Contacts (F12): off until configured; saving always needs confirmation  -->
+                <wuc:SettingsCard Description="{x:Bind ViewModel.GoogleContactsStatus, Mode=OneWay}" Header="Ukládat klienty do Google Contacts">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE77B;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <ToggleSwitch IsOn="{x:Bind ViewModel.GoogleContactsEnabled, Mode=TwoWay}" />
+                </wuc:SettingsCard>
+                <wuc:SettingsCard Description="{x:Bind ViewModel.GoogleContactsMessage, Mode=OneWay}" Header="Google účet (OAuth)">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE72E;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBox
+                            MinWidth="200"
+                            PlaceholderText="OAuth Client ID"
+                            Text="{x:Bind ViewModel.GoogleContactsClientId, Mode=TwoWay}" />
+                        <!--  Not bound: the secret is read and stored only when Připojit is clicked  -->
+                        <PasswordBox
+                            x:Name="GoogleClientSecretBox"
+                            MinWidth="140"
+                            PlaceholderText="Client secret (volitelné)" />
+                        <Button
+                            Command="{x:Bind ViewModel.ConnectGoogleCommand}"
+                            CommandParameter="{x:Bind GoogleClientSecretBox.Password, Mode=OneWay}"
+                            Content="Připojit" />
+                        <Button Command="{x:Bind ViewModel.DisconnectGoogleCommand}" Content="Odpojit" />
+                    </StackPanel>
+                </wuc:SettingsCard>
+
+                <!--  Call history export retention -->
+                <wuc:SettingsCard Description="Applied at the next call history update. Older calls are left out of each new export; export files are deleted when the export is off or not rewritten within the limit; finished or rejected outbox entries are removed (writes with an uncertain result are kept until checked). The app's call history is not touched." Header="Call history export retention">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE74D;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <ComboBox
+                        MinWidth="140"
+                        ItemsSource="{x:Bind ViewModel.CallLogRetentionTypes.Values}"
+                        SelectedItem="{x:Bind ViewModel.SelectedCallLogRetention, Mode=TwoWay}" />
+                </wuc:SettingsCard>
+
+                <!--  HubSpot call write (F10): off until a token is saved; every write needs confirmation at the call  -->
+                <wuc:SettingsCard Description="{x:Bind ViewModel.HubSpotStatus, Mode=OneWay}" Header="HubSpot – zápis výsledku hovoru" IsEnabled="{x:Bind ViewModel.HubSpotSupported}">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE8F1;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <StackPanel MinWidth="240" Spacing="8">
+                        <TextBox PlaceholderText="Portal ID (nepovinné, ověří se u HubSpotu)" Text="{x:Bind ViewModel.HubSpotPortalId, Mode=TwoWay}" />
+                        <PasswordBox PlaceholderText="Token soukromé aplikace" Password="{x:Bind ViewModel.HubSpotToken, Mode=TwoWay}" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Content="Uložit" Click="{x:Bind ViewModel.SaveHubSpot}" />
+                            <Button Content="Odpojit" Click="{x:Bind ViewModel.DisconnectHubSpot}" />
+                        </StackPanel>
+                    </StackPanel>
                 </wuc:SettingsCard>
 
                 <!--  Backdrop material -->

@@ -21,7 +21,13 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
     public ExternalDialStatus Status { get; private set; }
     public event Action? Changed;
 
-    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready, TimeSpan? queuedFor = null)
+    public bool HasSeen(string id)
+    {
+        lock (gate) return seen.Contains(id);
+    }
+
+    /// <param name="expiresAt">Absolute expiry of a DialRequest; the wait for a device never runs past it.</param>
+    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready, TimeSpan? queuedFor = null, DateTimeOffset? expiresAt = null)
     {
         lock (gate)
         {
@@ -34,6 +40,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
             RejectedDuringSubmission = false;
             if (!autoDial) { SetStatus(ExternalDialStatus.Prefilled); return true; }
             remaining = TimeSpan.FromSeconds(60) - (queuedFor > TimeSpan.Zero ? queuedFor.Value : TimeSpan.Zero);
+            if (expiresAt is { } deadline && deadline - clock.GetUtcNow() is var untilExpiry && untilExpiry < remaining) remaining = untilExpiry;
             if (remaining <= TimeSpan.Zero) { SetStatus(ExternalDialStatus.Expired); return true; }
             started = clock.GetTimestamp();
             pending = new CancellationTokenSource();

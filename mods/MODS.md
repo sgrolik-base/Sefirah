@@ -66,7 +66,7 @@ Mody se nasazují v pořadí commitů. Pozdější mody stavějí na dřívějš
 - **Test bez telefonu:** spusť kontroly v `tests/Sefirah.LogicChecks`; nevytáčej skutečné číslo bez samostatného povolení.
 ## Připravené, zatím neimplementované
 
-- **Auto-ukládání volaných lidí do Google Contacts** (HubSpot / Lusha / Apollo přes nové Chrome rozšíření, skupina „base.com klienti“). Specifikace: `Claude Done Work\Automatizace a Nastroje\2026-11-10 Sefirah Dialer Paste\SPEC-Sefirah-auto-contacts.md`. Dělat jako samostatný PR `feat/auto-contacts`, po merge přidat jako další dostupný mod.
+- **Auto-ukládání volaných lidí do Google Contacts** (HubSpot / Lusha / Apollo přes nové Chrome rozšíření, skupina „base.com klienti“). Specifikace: `Claude Done Work\Automatizace a Nastroje\2026-11-10 Sefirah Dialer Paste\SPEC-Sefirah-auto-contacts.md`. Uložení po potvrzení je implementováno jako mod 0012 níže; kontext z vytáčení (F08) se předává, pokud odkaz nese jméno (rozšíření ho záměrně neposílá), viz `docs/integrations/README.md`.
 
 ## Build a instalace (co dělá Build-Install.cmd)
 
@@ -81,3 +81,19 @@ Poznámka k Task 2 (logický mod 0007): implementace a review opravy tvoří ví
 - Co: nový SMS odkaz vyžádá rozhodnutí před nahrazením textu/příloh; aktivace se neztrácejí v singleton slotu. Nebezpečné nebo neotevřené požadavky jsou viditelně odmítnuty.
 - Telefonní linka: omezená obnova PhoneLineWatcher, ochrana proti starým callbackům; žádné automatické opakování vytáčení. PLT watcher a skutečné audio jsou samostatné omezení.
 - Testy a přejímka: docs/task3/README.md, tests/Sefirah.LogicChecks a tests/Sefirah.WatcherChecks. Nový kód není součástí dříve instalované verze3.2.0.7.
+
+### 0009 – Outbox hovorů, retence exportu, CSV ochrana a CI (Task 5 PR A)
+- Co: trvalá identita hovoru deviceId:callLogId + verze, JSON outbox se stavy Pending/InFlight/Done/Failed/Unknown (zatím bez sinku, nic se neodesílá). Nastavení → General → **Call history export retention** (výchozí Keep = dosavadní chování). Jména kontaktů v CSV jsou chráněná proti formula injection. GitHub Actions checks.yml spouští kontroly.
+- Podrobnosti: docs/integrations/call-outbox.md.
+
+### 0010 – Potvrzený zápis výsledku hovoru do HubSpotu a text pro Compass (Task 5 PR B, F10/F11)
+- Co: u vybraného hovoru tlačítko **Zapsat výsledek hovoru** otevře návrh (záznam, směr, délka, technický stav, výsledek zvolený člověkem, poznámka). Do HubSpotu (CRM Calls API v3 + asociace) se zapíše až po potvrzení; vypnuto, dokud uživatel v Nastavení → General neuloží Portal ID a token. **Kopírovat pro Compass** jen zkopíruje text a otevře Compass. HubSpot Calling Extensions SDK (F13) není implementováno.
+- Podrobnosti: docs/integrations/hubspot-call-writeback.md.
+
+### 0011 – Volání z HubSpotu a Compassu přes sefirah:dial (Task 4, F06–F08)
+- Co: odkaz `sefirah:dial` (DialRequest v1 s ID, expirací a kontextem kontaktu) předvyplní dialer a ukáže kontext jako neověřený; opakovaný požadavek se stejným ID nic nezmění ani znovu nevytočí. Nastavení → General → **Volání z CRM (sefirah:dial)** (výchozí vypnuto). Chrome rozšíření MV3 v `extension/`.
+- Podrobnosti: docs/integrations/hubspot-compass-calling.md.
+
+### 0012 – Uložení klienta do Google Contacts (Task 4, F12)
+- Co: návrh kontaktu a uložení až po potvrzení, undo jen vlastního kontaktu, nejistý výsledek se dohledá místo nového POST. Nastavení → General → **Ukládat klienty do Google Contacts** + **Google účet (OAuth)** (výchozí vypnuto). Tlačítko se ukáže po vytočení přes odkaz z 0011, který nese jméno a CRM zdroj (z rozšíření zatím ne, to jméno neposílá).
+- Podrobnosti: docs/integrations/google-contacts.md; rozcestník integrací: docs/integrations/README.md.
