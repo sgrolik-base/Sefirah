@@ -18,6 +18,7 @@ if (-not (git remote | Select-String -SimpleMatch 'upstream')) {
     git remote add upstream https://github.com/shrimqy/Sefirah
 }
 git fetch upstream --tags
+if ($LASTEXITCODE -ne 0) { throw 'Fetching upstream failed; no branch changed.' }
 
 $base = (git show "${ModsRef}:mods/BASE").Trim()
 $target = (git rev-parse $UpstreamRef).Trim()
@@ -43,7 +44,10 @@ if ($base -eq $target) {
 }
 
 $branch = "update/upstream-$($target.Substring(0, 7))"
-git branch -f $branch $ModsRef
+git show-ref --verify --quiet "refs/heads/$branch"
+if ($LASTEXITCODE -eq 0) { throw "Update branch $branch already exists; inspect it instead of overwriting it." }
+git branch $branch $ModsRef
+if ($LASTEXITCODE -ne 0) { throw 'Creating update branch failed.' }
 git -c user.name=sgrolik-base -c user.email=s.grolik@baselinker.com rebase --onto $target $base $branch
 if ($LASTEXITCODE -ne 0) {
     Write-Host ''
