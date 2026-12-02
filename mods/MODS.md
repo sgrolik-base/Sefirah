@@ -19,12 +19,12 @@ modu je patch v `mods/patches/`. Po vydání nového Sefirah se mody znovu nasad
 ### Postup, když vyjde nový Sefirah
 
 1. Dvojklik `mods/Update-From-Upstream.cmd`. Vypíše mody, novinky v upstreamu a soubory, které mění obojí (tam hrozí konflikt).
-2. Konflikt? Skript zastaví u konkrétního modu. Otevři ho v tabulce níže, oprav soubory, `git add …`, `git rebase --continue`.
-3. Na konci skript sám zapíše nový `mods/BASE`.
-4. Dvojklik `mods/Build-Install.cmd` a projdi **Test** u každého modu.
-5. Pushni větev `update/upstream-<sha>` a otevři PR na `master`. Po merge spusť `mods/export-mods.ps1` (nové záložní patche) a dej to jako PR.
+2. Konflikt? Skript zastaví u konkrétního modu. Oprav soubory, `git add …`, `git rebase --continue`. Po dokončení celého rebase ručně spusť vypsané příkazy pro zápis a commit nového `mods/BASE`; samotné continue tento krok neprovede.
+3. Bez konfliktu skript zapíše nový `mods/BASE` sám. V obou případech ověř, že odpovídá zvolenému upstream SHA.
+4. Projdi diff, kontroly a build bez instalace, pushni update větev a otevři PR do vlastního `master`. Otestuj mody podle plánu před přijetím releasu.
+5. Po review a merge nejdřív vytvoř a ověř zálohu aplikace i LocalState (Build-Install ji sám nedělá). Až poté použij `mods/Build-Install.cmd`. Obnov patche přes `mods/export-mods.ps1` a dej je jako PR. Podrobnosti: `docs/FORK-UPDATES.md`.
 
-Mody se nasazují **v pořadí 0001 → 0006** (pořadí commitů). Pozdější mody stavějí na dřívějších (hlavně `CallsPage.xaml(.cs)` a `CallsPageViewModel.cs`), takže je nevynechávej jednotlivě. Chování se vypíná v **Nastavení → General**, ne odebráním patche.
+Mody se nasazují v pořadí commitů. Pozdější mody stavějí na dřívějších (hlavně `CallsPage.xaml(.cs)` a `CallsPageViewModel.cs`), takže je nevynechávej jednotlivě. Chování se vypíná v **Nastavení → General**, ne odebráním patche.
 
 ## Seznam modů
 
