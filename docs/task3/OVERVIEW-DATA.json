@@ -1,0 +1,156 @@
+[
+  {
+    "id": "F01",
+    "name": "Stav předání hovoru",
+    "status": "installed",
+    "benefit": "Poznáš, proč se hovor nepředal telefonu.",
+    "evidence": "Task 2 je v nainstalované verzi 3.2.0.7; předání neznamená spojení hovoru."
+  },
+  {
+    "id": "F02",
+    "name": "Bezpečné externí vytáčení",
+    "status": "installed",
+    "benefit": "Chybný odkaz nevytočí číslo a čekání lze zrušit.",
+    "evidence": "Task 2 instalován; 71/71 logických kontrol. Živý hovor nebyl ověřen."
+  },
+  {
+    "id": "F03",
+    "name": "Ochrana SMS konceptů a aktivací",
+    "status": "source-tested",
+    "benefit": "Nový odkaz nepřepíše rozepsanou zprávu ani přílohy bez potvrzení.",
+    "evidence": "Task 3: fronta 8, explicitní nahrazení/zrušení, odmítnutí během hovoru a neblokující upozornění. 81 logických kontrol prošlo; ještě nenainstalováno, UI na telefonu neověřeno."
+  },
+  {
+    "id": "F04",
+    "name": "Obnova telefonní linky",
+    "status": "source-tested",
+    "benefit": "Zastavené sledování linky se omezeně obnoví bez opakovaného vytáčení.",
+    "evidence": "Task 3: 7 fake watcher kontrol, ochrana před starými událostmi. Nejvýše 3 obnovy za běh aplikace; pak restart. PLT DeviceWatcher bez obnovy, skutečné Bluetooth/audio neověřeno. Nenainstalováno."
+  },
+  {
+    "id": "F05",
+    "name": "Opakovatelné kontroly a build",
+    "status": "source-tested",
+    "benefit": "Další změny lze před instalací zkontrolovat.",
+    "evidence": "Kontroly 71/71 a Release build prošly; CI zatím není hotové."
+  },
+  {
+    "id": "F06",
+    "name": "Volání z HubSpotu",
+    "status": "manual-unverified",
+    "benefit": "Číslo z kontaktu by šlo otevřít přímo v dialeru.",
+    "evidence": "Konkrétní klikací cesta v uživatelově CRM a asociace TEL nejsou ověřeny."
+  },
+  {
+    "id": "F07",
+    "name": "Volání z Compassu",
+    "status": "manual-unverified",
+    "benefit": "Číslo klienta by šlo otevřít bez ručního přepisu.",
+    "evidence": "Skutečný odkaz a chování v Compassu nejsou ověřeny."
+  },
+  {
+    "id": "F08",
+    "name": "Kontext kontaktu a návrat do CRM",
+    "status": "planned",
+    "benefit": "Po hovoru snadno najdeš správný záznam klienta.",
+    "evidence": "Navržený kontrakt; integrace ani lokální bridge zatím neexistují."
+  },
+  {
+    "id": "F09",
+    "name": "Spolehlivá evidence hovorů",
+    "status": "planned",
+    "benefit": "Opakovaný import nemá vytvářet duplicitní záznamy.",
+    "evidence": "Navržen stabilní identifikátor, checkpoint a outbox; není implementováno."
+  },
+  {
+    "id": "F10",
+    "name": "Zápis výsledku do HubSpotu",
+    "status": "planned",
+    "benefit": "Výsledek hovoru bude přiřazen správnému klientovi.",
+    "evidence": "Návrh s potvrzením uživatelem; zápis a přiřazení nejsou ověřeny."
+  },
+  {
+    "id": "F11",
+    "name": "Podklad po hovoru pro Compass",
+    "status": "planned",
+    "benefit": "Dostaneš připravený text a odkaz pro ruční zápis.",
+    "evidence": "Návrh; zapisovací API není doloženo."
+  },
+  {
+    "id": "F12",
+    "name": "Uložení do Google Contacts",
+    "status": "planned",
+    "benefit": "Klientské kontakty bude možné mít i v telefonu.",
+    "evidence": "Plán vyžaduje OAuth, deduplikaci a ověření povolení; vytvoření kontaktu není hotové."
+  },
+  {
+    "id": "F13",
+    "name": "Volání uvnitř HubSpotu",
+    "status": "planned",
+    "benefit": "Potenciálně méně přepínání mezi CRM a dialerem.",
+    "evidence": "Jen návrh samostatného SDK průzkumu; dostupnost účtu a propojení neověřeny."
+  },
+  {
+    "id": "F14",
+    "name": "Kontext z Lusha a Apollo",
+    "status": "planned",
+    "benefit": "Údaje z otevřené stránky mohou usnadnit identifikaci kontaktu.",
+    "evidence": "Pouze návrh; obsah nepřístupného iframe nemusí být dostupný."
+  },
+  {
+    "id": "F15",
+    "name": "Retence a soukromí exportů",
+    "status": "planned",
+    "benefit": "Jasná pravidla uchování omezí zbytečné ukládání osobních údajů.",
+    "evidence": "Částečně: ochrana forku a upstream aktualizace jsou hotové samostatně v U01. Explicitní retence a další zásady exportů zbývají."
+  },
+  {
+    "id": "M01",
+    "name": "Vložení a očištění čísla",
+    "status": "installed",
+    "benefit": "Vložené číslo se upraví do tvaru vhodného pro vytáčení.",
+    "evidence": "Mod 0001 je součástí nainstalovaného buildu; chování s telefonem ručně neověřeno."
+  },
+  {
+    "id": "M02",
+    "name": "Odkazy tel: a sms:",
+    "status": "installed",
+    "benefit": "Telefonní odkaz otevře dialer nebo připraví SMS.",
+    "evidence": "Mod 0002 v buildu; výchozí aplikace Windows a konkrétní odkazy je nutné ověřit."
+  },
+  {
+    "id": "M03",
+    "name": "Úvodní obrazovka a automatické vytáčení",
+    "status": "installed",
+    "benefit": "Po spuštění se otevře zvolená obrazovka a lze zapnout rychlé vytáčení.",
+    "evidence": "Mod 0003 v buildu; živé vytáčení a Bluetooth nebyly ověřeny."
+  },
+  {
+    "id": "M04",
+    "name": "Hledání kontaktů",
+    "status": "installed",
+    "benefit": "Jméno nebo část čísla rychle nabídne kontakt z telefonu.",
+    "evidence": "Mod 0004 v buildu; konkrétní seznam kontaktů nebyl ručně ověřen."
+  },
+  {
+    "id": "M05",
+    "name": "Historie a export hovorů",
+    "status": "installed",
+    "benefit": "Rozlišíš výsledek hovoru a historii můžeš použít v CSV či JSON.",
+    "evidence": "Mod 0005 v buildu; zobrazení a aktuálnost exportu vyžadují ruční kontrolu."
+  },
+  {
+    "id": "M06",
+    "name": "Přepínač exportu",
+    "status": "installed",
+    "benefit": "Export historie lze vypnout v nastavení.",
+    "evidence": "Mod 0006 v buildu; vypnutí nemaže dříve vytvořené soubory."
+  },
+  {
+    "id": "U01",
+    "name": "Aktualizace vlastního forku",
+    "status": "source-tested",
+    "benefit": "Novou verzi lze připravit ve větvi bez změny masteru.",
+    "evidence": "Test konfliktu updateru prošel; instalace aktualizace a obnovení zálohy nebyly tímto testem prokázány."
+  }
+]

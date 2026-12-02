@@ -351,6 +351,7 @@
             <Grid win:Margin="0,32,0,0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
                 <NavigationView
@@ -428,11 +429,13 @@
 
                 <Frame
                     x:Name="ContentFrame"
-                    Grid.Row="1"
+                    Grid.Row="2"
                     Background="{ThemeResource LayerFillColorDefault}"
                     BorderBrush="{StaticResource CardStrokeColorDefault}"
                     BorderThickness="1,1,0,0"
                     CornerRadius="10,0,0,0" />
+                <InfoBar x:Name="ExternalActivationNotice" Grid.Row="1" IsOpen="False"
+                    Severity="Warning" IsClosable="True" Title="External request not opened" />
             </Grid>
         </NavigationView>
         <userControls:TitleBar

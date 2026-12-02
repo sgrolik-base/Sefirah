@@ -5,6 +5,14 @@ static class CoordinatorChecks
 {
     public static async Task Run(Action<string, bool> check)
     {
+        var queueClock = new ManualClock();
+        var queueCalls = 0;
+        var queued = new ExternalDialCoordinator(queueClock, (_, _, _, _) => { queueCalls++; return Task.FromResult(new DialResult(DialOutcome.Submitted, "submitted")); });
+        queued.Request("queued", "123", "device", "transport", true, false, TimeSpan.FromSeconds(55));
+        queueClock.Advance(TimeSpan.FromSeconds(5));
+        await Task.Yield();
+        queued.DeviceReady("device", "transport");
+        check("queue delay counts against call expiry", queueCalls == 0 && queued.Status == ExternalDialStatus.Expired);
         var clock = new ManualClock();
         int calls = 0;
         var coordinator = new ExternalDialCoordinator(clock, (_, _, _, _) => { calls++; return Task.FromResult(new DialResult(DialOutcome.Submitted, "submitted")); });

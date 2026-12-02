@@ -23,7 +23,8 @@ public sealed class PhoneLineService(
     private readonly ConcurrentDictionary<Guid, PhoneLine> phoneLinesByLineId = new();
 
     private DeviceWatcher? pltDeviceWatcher;
-    private PhoneLineWatcher? phoneLineWatcher;
+    private WatcherRecovery<PhoneLineWatcher>? watcherRecovery;
+    private int initialized;
     private CancellationTokenSource? refreshCts;
 
     private PairedDevice? ActiveDevice => deviceManager.ActiveDevice;
@@ -37,6 +38,7 @@ public sealed class PhoneLineService(
 
     public async Task InitializeAsync()
     {
+        if (Interlocked.Exchange(ref initialized, 1) != 0) return;
         var contractOk = CallingFeatureUtils.IsBluetoothCallingSupportedByPlatform();
         if (!contractOk)
             logger.Warn("CallsPhoneContract v5 not present on this OS.");
@@ -46,7 +48,7 @@ public sealed class PhoneLineService(
             logger.Warn("Phone line transport LAF not unlocked.");
 
         var callingSupported = contractOk && transportApisOk;
-        if (!callingSupported) 
+        if (!callingSupported)
         {
             SetLineStatus(CallingLineStatus.NotSupported);
             return;
@@ -55,7 +57,7 @@ public sealed class PhoneLineService(
         if (!supportsCallControl)
             logger.Info("CallsPhoneContract v6 not present");
 
-        if (!await bluetoothRadioManager.RefreshAsync()) 
+        if (!await bluetoothRadioManager.RefreshAsync())
         {
             SetLineStatus(CallingLineStatus.BluetoothAdapterNotFound);
             return;
@@ -88,59 +90,77 @@ public sealed class PhoneLineService(
 
     private async Task StartPhoneLineWatcherAsync()
     {
-        try
-        {
-            var store = await PhoneCallManager.RequestStoreAsync();
-            phoneLineWatcher = store.RequestLineWatcher();
-            phoneLineWatcher.LineAdded += OnPhoneLineAdded;
-            phoneLineWatcher.LineRemoved += OnPhoneLineRemoved;
-            phoneLineWatcher.Stopped += OnPhoneLineWatcherStopped;
-            phoneLineWatcher.LineUpdated += OnPhoneLineUpdated;
-            phoneLineWatcher.Start();
-        }
-        catch (Exception ex)
-        {
-            logger.Error("Failed to start PhoneLine watcher", ex);
-            phoneLineWatcher = null;
-        }
+        watcherRecovery = new WatcherRecovery<PhoneLineWatcher>(
+            async () => (await PhoneCallManager.RequestStoreAsync()).RequestLineWatcher(),
+            watcher =>
+            {
+                watcher.LineAdded += OnPhoneLineAdded;
+                watcher.LineRemoved += OnPhoneLineRemoved;
+                watcher.LineUpdated += OnPhoneLineUpdated;
+                watcher.Stopped += OnPhoneLineWatcherStopped;
+            },
+            watcher =>
+            {
+                watcher.LineAdded -= OnPhoneLineAdded;
+                watcher.LineRemoved -= OnPhoneLineRemoved;
+                watcher.LineUpdated -= OnPhoneLineUpdated;
+                watcher.Stopped -= OnPhoneLineWatcherStopped;
+            },
+            watcher => watcher.Start(),
+            async _ => await RefreshStateAsync(),
+            ex => logger.Error("Failed to start PhoneLine watcher", ex),
+            maxRecoveries: 3);
+        await watcherRecovery.StartAsync();
     }
 
     private async void OnPhoneLineUpdated(PhoneLineWatcher sender, PhoneLineWatcherEventArgs args)
     {
+        if (watcherRecovery?.IsCurrent(sender) != true) return;
         var line = await PhoneLine.FromIdAsync(args.LineId);
-        if (line is null) return;
+        if (line is null || watcherRecovery?.IsCurrent(sender) != true) return;
 
         logger.Debug($"PhoneLine updated {args.LineId} (DisplayName={line.DisplayName})");
-        phoneLinesByLineId[args.LineId] = line;
+        if (watcherRecovery?.RunIfCurrent(sender, () => phoneLinesByLineId[args.LineId] = line) != true) return;
         await RefreshStateAsync();
         if (supportsCallControl)
-            CheckActiveCalls(line);
+            CheckActiveCalls(line, sender);
     }
 
-    private void OnPhoneLineWatcherStopped(PhoneLineWatcher sender, object args) => logger.Warn("PhoneLine watcher stopped");
+    private async void OnPhoneLineWatcherStopped(PhoneLineWatcher sender, object args)
+    {
+        if (watcherRecovery?.IsCurrent(sender) != true) return;
+        logger.Warn("PhoneLine watcher stopped; attempting bounded recovery");
+        await watcherRecovery.StoppedAsync(sender, () =>
+        {
+            phoneLinesByLineId.Clear();
+            SetLineStatus(CallingLineStatus.NotLinked);
+        });
+    }
 
     private async void OnPhoneLineAdded(PhoneLineWatcher sender, PhoneLineWatcherEventArgs args)
     {
+        if (watcherRecovery?.IsCurrent(sender) != true) return;
         var line = await PhoneLine.FromIdAsync(args.LineId);
-        if (line is null) return; 
+        if (line is null || watcherRecovery?.IsCurrent(sender) != true) return;
 
         logger.Debug($"PhoneLine added/updated {args.LineId} (DisplayName={line.DisplayName})");
-        phoneLinesByLineId[args.LineId] = line;
+        if (watcherRecovery?.RunIfCurrent(sender, () => phoneLinesByLineId[args.LineId] = line) != true) return;
         await RefreshStateAsync();
         if (supportsCallControl)
-            CheckActiveCalls(line);
+            CheckActiveCalls(line, sender);
     }
 
     private async void OnPhoneLineRemoved(PhoneLineWatcher sender, PhoneLineWatcherEventArgs args)
     {
+        if (watcherRecovery?.IsCurrent(sender) != true) return;
         logger.Debug($"PhoneLine removed {args.LineId}");
-        phoneLinesByLineId.TryRemove(args.LineId, out _);
+        if (watcherRecovery?.RunIfCurrent(sender, () => phoneLinesByLineId.TryRemove(args.LineId, out _)) != true) return;
         await RefreshStateAsync();
     }
 
     private void OnCallStateChanged(object? sender, object e) => CheckActiveCalls();
 
-    private async void CheckActiveCalls(PhoneLine line)
+    private async void CheckActiveCalls(PhoneLine line, PhoneLineWatcher watcher)
     {
         try
         {
@@ -150,7 +170,7 @@ public sealed class PhoneLineService(
                 if (string.IsNullOrEmpty(line.TransportDeviceId))
                     continue;
 
-                CallStateChanged?.Invoke(this, new PhoneCall(activeCall, line.TransportDeviceId));
+                watcherRecovery?.RunIfCurrent(watcher, () => CallStateChanged?.Invoke(this, new PhoneCall(activeCall, line.TransportDeviceId)));
             }
         }
         catch (Exception ex)
@@ -161,6 +181,8 @@ public sealed class PhoneLineService(
 
     private async void CheckActiveCalls()
     {
+        var watcher = watcherRecovery?.Snapshot;
+        if (watcher is null) return;
         var seenCallIds = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var (lineId, line) in phoneLinesByLineId)
@@ -175,7 +197,7 @@ public sealed class PhoneLineService(
                         if (string.IsNullOrEmpty(line.TransportDeviceId))
                             continue;
 
-                        CallStateChanged?.Invoke(this, new PhoneCall(activeCall, line.TransportDeviceId));
+                        watcherRecovery?.RunIfCurrent(watcher, () => CallStateChanged?.Invoke(this, new PhoneCall(activeCall, line.TransportDeviceId)));
                     }
                 }
             }
@@ -231,8 +253,9 @@ public sealed class PhoneLineService(
     }
 
     public async Task RefreshStateAsync(CancellationToken cancellationToken = default)
-    { 
-        if (bluetoothRadioManager.RadioState is not RadioState.On) 
+    {
+        var watcher = watcherRecovery?.Snapshot;
+        if (bluetoothRadioManager.RadioState is not RadioState.On)
         {
             SetLineStatus(CallingLineStatus.BluetoothAdapterOff);
             return;
@@ -256,7 +279,8 @@ public sealed class PhoneLineService(
             await SaveTransportIdAsync(device, transportId);
         }
 
-        SetLineStatus(await ConnectTransportAsync(transportId, cancellationToken));
+        var status = await ConnectTransportAsync(transportId, cancellationToken);
+        watcherRecovery?.RunIfCurrent(watcher, () => SetLineStatus(watcher is null ? CallingLineStatus.NotLinked : status));
     }
 
     private async Task<CallingLineStatus> ConnectTransportAsync(string transportDeviceId, CancellationToken cancellationToken = default)
@@ -322,7 +346,7 @@ public sealed class PhoneLineService(
     }
 
     private async void OnBluetoothRadioStateChanged(RadioState radioState)
-    {   
+    {
         await RefreshStateAsync();
     }
 

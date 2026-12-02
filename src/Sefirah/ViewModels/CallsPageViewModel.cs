@@ -271,6 +271,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
     private bool externalDialPending;
 
     private bool manualDialInProgress;
+    public bool IsDialRequestBusy => manualDialInProgress || externalCoordinator.IsBusy;
     private bool displayExternalDialStatus;
     private ExternalDialCoordinator? externalCoordinatorField;
     private ExternalDialCoordinator externalCoordinator => externalCoordinatorField ??= new ExternalDialCoordinator(
@@ -282,7 +283,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
     [ObservableProperty]
     public partial bool CanCancelExternalDial { get; set; }
 
-    public void PrepareExternalDial(string requestId, string number, bool dialImmediately)
+    public void PrepareExternalDial(string requestId, string number, bool dialImmediately, TimeSpan? queuedFor = null)
     {
         if (externalCoordinator.IsBusy || manualDialInProgress)
         {
@@ -301,7 +302,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
         }
         displayExternalDialStatus = true;
         externalCoordinator.Request(requestId, number, ActiveDevice?.Id,
-            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer);
+            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer, queuedFor);
     }
 
     private async void OnExternalDialStatusChanged()

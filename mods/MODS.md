@@ -76,3 +76,8 @@ Mody se nasazují v pořadí commitů. Pozdější mody stavějí na dřívějš
 - Návrat na oficiální verzi: `Get-AppxPackage shrimqy.Seki-PhoneLink | Remove-AppxPackage`, pak Sefirah z Microsoft Store (párování se ztratí).
 
 Poznámka k Task 2 (logický mod 0007): implementace a review opravy tvoří více navazujících commitů. Updater je přehraje v pořadí historie; po merge exportujte celou sérii, ne pouze první feature commit. Čísla nových patch souborů stanoví export podle skutečného počtu commitů.
+
+### 0008 – Ochrana konceptů, fronta aktivací a obnova linky (Task 3)
+- Co: nový SMS odkaz vyžádá rozhodnutí před nahrazením textu/příloh; aktivace se neztrácejí v singleton slotu. Nebezpečné nebo neotevřené požadavky jsou viditelně odmítnuty.
+- Telefonní linka: omezená obnova PhoneLineWatcher, ochrana proti starým callbackům; žádné automatické opakování vytáčení. PLT watcher a skutečné audio jsou samostatné omezení.
+- Testy a přejímka: docs/task3/README.md, tests/Sefirah.LogicChecks a tests/Sefirah.WatcherChecks. Nový kód není součástí dříve instalované verze3.2.0.7.

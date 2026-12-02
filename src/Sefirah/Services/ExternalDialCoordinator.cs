@@ -12,6 +12,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
     private string? device;
     private string? transport;
     private long started;
+    private TimeSpan remaining;
     private bool switchedDuringSubmission;
     public bool RejectedDuringSubmission { get; private set; }
     public DialResult? Result { get; private set; }
@@ -20,7 +21,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
     public ExternalDialStatus Status { get; private set; }
     public event Action? Changed;
 
-    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready)
+    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready, TimeSpan? queuedFor = null)
     {
         lock (gate)
         {
@@ -32,6 +33,8 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
             switchedDuringSubmission = false;
             RejectedDuringSubmission = false;
             if (!autoDial) { SetStatus(ExternalDialStatus.Prefilled); return true; }
+            remaining = TimeSpan.FromSeconds(60) - (queuedFor > TimeSpan.Zero ? queuedFor.Value : TimeSpan.Zero);
+            if (remaining <= TimeSpan.Zero) { SetStatus(ExternalDialStatus.Expired); return true; }
             started = clock.GetTimestamp();
             pending = new CancellationTokenSource();
             SetStatus(ExternalDialStatus.AwaitingDevice);
@@ -93,7 +96,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
     private void StartLocked(string? currentDevice, string? currentTransport)
     {
         if (Status != ExternalDialStatus.AwaitingDevice || currentDevice is null) return;
-        if (clock.GetElapsedTime(started) >= TimeSpan.FromSeconds(60)) { pending?.Cancel(); SetStatus(ExternalDialStatus.Expired); return; }
+        if (clock.GetElapsedTime(started) >= remaining) { pending?.Cancel(); SetStatus(ExternalDialStatus.Expired); return; }
         if (device is not null && device != currentDevice) { Cancel(); return; }
         if (transport is not null && !string.Equals(transport, currentTransport, StringComparison.OrdinalIgnoreCase)) { Cancel(); return; }
         device ??= currentDevice;
@@ -104,7 +107,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
     }
     private async Task ExpireAsync(CancellationTokenSource token)
     {
-        try { await Task.Delay(TimeSpan.FromSeconds(60), clock, token.Token); }
+        try { await Task.Delay(remaining, clock, token.Token); }
         catch (OperationCanceledException) { return; }
         lock (gate)
             if (ReferenceEquals(pending, token) && Status == ExternalDialStatus.AwaitingDevice) SetStatus(ExternalDialStatus.Expired);

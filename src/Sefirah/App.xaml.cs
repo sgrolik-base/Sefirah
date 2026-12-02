@@ -188,21 +188,18 @@ public partial class App : Application
         var link = ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString);
         if (link is not null)
         {
-            PendingExternalLink.Replace(link, false);
-            TryApplyPendingExternalLink();
+            QueueExternalLink(link, false);
             return;
         }
 
         if (protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase))
         {
-            PendingExternalLink.Replace(null, true);
-            TryApplyPendingExternalLink();
+            QueueExternalLink(null, true);
             return;
         }
         if (protocolArgs.Uri.Scheme.Equals("sms", StringComparison.OrdinalIgnoreCase) || protocolArgs.Uri.Scheme.Equals("smsto", StringComparison.OrdinalIgnoreCase))
         {
-            PendingExternalLink.Replace(null, true);
-            TryApplyPendingExternalLink();
+            QueueExternalLink(null, true);
             return;
         }
         if (!ExternalLinkParser.IsMirroringUri(protocolArgs.Uri)) return;
@@ -244,32 +241,135 @@ public partial class App : Application
 
 #endif
 
-    /// <summary>tel:/sms: link waiting until the main page exists. Kept in memory only.</summary>
     private static readonly PendingExternalActivation PendingExternalLink = new();
+    private static bool processingExternalLinks;
+    private static bool externalDecisionOpen;
+    private static int rejectedExternalLinks;
+    private static long externalGeneration;
 
-    /// <summary>Prefills the dialer or a new SMS draft from a pending link. Never calls or sends.</summary>
-    public static void TryApplyPendingExternalLink()
+    private static void QueueExternalLink(ExternalLink? link, bool rejection)
     {
-        if (MainWindow?.Content is not Frame { Content: MainPage mainPage }) return;
-        var activation = PendingExternalLink.Take();
-        if (activation is null) return;
-        if (activation.IsRejection)
+        externalGeneration++;
+        if (rejection && MainWindow?.Content is Frame { Content: MainPage })
         {
-            Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowInvalidExternalDial(activation);
-            mainPage.NavigateToPage("Calls");
-            return;
+            // Disarm a waiting call immediately, even while a draft dialog is open.
+            Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowInvalidExternalDial(
+                new ExternalActivation(Guid.NewGuid().ToString(), null, true));
         }
-        var link = activation.Link!;
-        if (link.IsSms)
+        var call = Ioc.Default.GetService<ICallFeature>();
+        var callActive = call?.PrimaryCall is not null || call?.SecondaryCall is not null;
+        if (((externalDecisionOpen || callActive) && link is { IsSms: false }) || !PendingExternalLink.Replace(link, rejection))
+            rejectedExternalLinks++;
+        TryApplyPendingExternalLink();
+    }
+
+    public static async void TryApplyPendingExternalLink()
+    {
+        if (processingExternalLinks || MainWindow?.Content is not Frame { Content: MainPage mainPage }) return;
+        processingExternalLinks = true;
+        var failed = false;
+        var modalWasShown = false;
+        var callDispatched = false;
+        try
         {
-            Ioc.Default.GetRequiredService<MessagesViewModel>().PrepareExternalDraft(link.Numbers, link.Body);
-            mainPage.NavigateToPage("Messages");
+            ExternalActivation? activation;
+            while ((activation = PendingExternalLink.Take()) is not null)
+            {
+                if (activation.IsRejection)
+                {
+                    Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowInvalidExternalDial(activation);
+                    mainPage.NavigateToPage("Calls");
+                    continue;
+                }
+                var link = activation.Link!;
+                if (!link.IsSms)
+                {
+                    // A queued request must never be delayed by a dialog or a previous call.
+                    var call = Ioc.Default.GetService<ICallFeature>();
+                    if (modalWasShown || callDispatched || call?.PrimaryCall is not null || call?.SecondaryCall is not null ||
+                        DateTimeOffset.UtcNow - activation.ReceivedAt >= TimeSpan.FromSeconds(60))
+                    {
+                        rejectedExternalLinks++;
+                        continue;
+                    }
+                    callDispatched = true;
+                    var dialImmediately = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.AutoDialTelLinks;
+                    Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(activation.Id, link.Numbers[0], dialImmediately, DateTimeOffset.UtcNow - activation.ReceivedAt);
+                    mainPage.NavigateToPage("Calls");
+                    continue;
+                }
+                var vm = Ioc.Default.GetRequiredService<MessagesViewModel>();
+                if (ExternalDraftDecision.NeedsDecision(vm.MessageText, vm.StagedAttachments.Count))
+                {
+                    var generation = externalGeneration;
+                    var ticket = new ExternalDraftTicket();
+                    var call = Ioc.Default.GetService<ICallFeature>();
+                    System.ComponentModel.PropertyChangedEventHandler changed = (_, _) => ticket.Invalidate();
+                    System.Collections.Specialized.NotifyCollectionChangedEventHandler collectionChanged = (_, _) => ticket.Invalidate();
+                    EventHandler callChanged = (_, _) => ticket.Invalidate();
+                    vm.PropertyChanged += changed;
+                    vm.StagedAttachments.CollectionChanged += collectionChanged;
+                    vm.NewConversationRecipients.CollectionChanged += collectionChanged;
+                    if (call is not null) call.ActiveCallChanged += callChanged;
+                    var text = vm.MessageText;
+                    var attachments = vm.StagedAttachments.ToArray();
+                    var recipients = vm.NewConversationRecipients.ToArray();
+                    var device = vm.ActiveDevice;
+                    var conversation = vm.SelectedConversation;
+                    var newConversation = vm.IsNewConversation;
+                    var dialog = new ContentDialog
+                    {
+                        Title = "Replace your message draft?",
+                        Content = "Your current message and attachments will be discarded if you replace them.",
+                        PrimaryButtonText = "Replace draft",
+                        CloseButtonText = "Cancel",
+                        DefaultButton = ContentDialogButton.Close,
+                        XamlRoot = MainWindow.Content.XamlRoot
+                    };
+                    modalWasShown = true;
+                    externalDecisionOpen = true;
+                    ContentDialogResult decision;
+                    try { decision = await dialog.ShowAsync(); }
+                    finally
+                    {
+                        externalDecisionOpen = false;
+                        vm.PropertyChanged -= changed;
+                        vm.StagedAttachments.CollectionChanged -= collectionChanged;
+                        vm.NewConversationRecipients.CollectionChanged -= collectionChanged;
+                        if (call is not null) call.ActiveCallChanged -= callChanged;
+                    }
+                    var unchanged = generation == externalGeneration && text == vm.MessageText &&
+                        attachments.SequenceEqual(vm.StagedAttachments) && recipients.SequenceEqual(vm.NewConversationRecipients) &&
+                        ReferenceEquals(device, vm.ActiveDevice) && ReferenceEquals(conversation, vm.SelectedConversation) &&
+                        newConversation == vm.IsNewConversation && !Ioc.Default.GetRequiredService<CallsPageViewModel>().IsDialRequestBusy &&
+                        call?.PrimaryCall is null && call?.SecondaryCall is null;
+                    if (!unchanged && decision == ContentDialogResult.Primary) rejectedExternalLinks++;
+                    if (!unchanged) ticket.Invalidate();
+                    if (!ticket.Consume(decision == ContentDialogResult.Primary)) continue;
+                }
+                ExternalDraftDecision.Apply(true, () => vm.PrepareExternalDraft(link.Numbers, link.Body));
+                mainPage.NavigateToPage("Messages");
+            }
+            if (rejectedExternalLinks > 0)
+            {
+                var count = rejectedExternalLinks;
+                rejectedExternalLinks = 0;
+                mainPage.ShowExternalActivationNotice(count);
+            }
         }
-        else
+        catch (Exception ex)
         {
-            var dialImmediately = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.AutoDialTelLinks;
-            Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(activation.Id, link.Numbers[0], dialImmediately);
-            mainPage.NavigateToPage("Calls");
+            failed = true;
+            Serilog.Log.Warning("Unable to process external request: {ErrorType}", ex.GetType().Name);
+            var count = 1 + rejectedExternalLinks + PendingExternalLink.RejectPending();
+            rejectedExternalLinks = 0;
+            mainPage.ShowExternalActivationNotice(count);
+        }
+        finally
+        {
+            externalDecisionOpen = false;
+            processingExternalLinks = false;
+            if (!failed && (rejectedExternalLinks > 0 || PendingExternalLink.HasPending)) TryApplyPendingExternalLink();
         }
     }
 

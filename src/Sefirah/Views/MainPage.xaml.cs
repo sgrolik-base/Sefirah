@@ -10,6 +10,11 @@ public sealed partial class MainPage : Page
     public MainPageViewModel ViewModel { get; }
     public DevicesViewModel DevicesViewModel { get; }
     private readonly ISessionManager SessionManager = Ioc.Default.GetRequiredService<ISessionManager>();
+    public void ShowExternalActivationNotice(int count)
+    {
+        ExternalActivationNotice.Message = $"{count} request(s) could not be opened safely. Your current draft was kept. Please open the links again.";
+        ExternalActivationNotice.IsOpen = true;
+    }
 
     // Left = inline expanded (open). Used at ≥1200 and at ≤360 so the pane fills the min window.
     // LeftCompact = rail when closed, overlay when open.
