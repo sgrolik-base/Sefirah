@@ -53,6 +53,9 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host ''
     Write-Host 'CONFLICT while re-applying a mod (see the commit title above; mods/MODS.md explains each mod).' -ForegroundColor Red
     Write-Host 'Fix the files, then: git add <files>; git rebase --continue   (or git rebase --abort to give up)'
+    Write-Host 'After the entire rebase completes, finalize the base manually before opening a PR:' -ForegroundColor Yellow
+    Write-Host "  Set-Content mods/BASE '$target' -NoNewline -Encoding ascii"
+    Write-Host "  git add mods/BASE; git commit -m 'chore(mods): record resolved upstream base'"
     exit 1
 }
 
@@ -63,5 +66,6 @@ git -c user.name=sgrolik-base -c user.email=s.grolik@baselinker.com commit -q -m
 
 Write-Host ''
 Write-Host "All mods re-applied on branch $branch (master untouched)." -ForegroundColor Green
-Write-Host 'Next: mods\Build-Install.cmd, test each mod (mods/MODS.md), push the branch, open a PR to master.'
+Write-Host 'Next: review the diff, run checks/build without installing, test each mod, and open a PR to this fork master.'
+Write-Host 'After review/merge: verify backups of the installed app and LocalState before running mods\Build-Install.cmd.'
 Write-Host 'After merging, run mods\export-mods.ps1 to refresh the backup patches.'
