@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="libphonenumber-csharp" Version="9.0.29" />
+    <Compile Include="../../src/Sefirah/Utils/ExternalLinkParser.cs" Link="ExternalLinkParser.cs" />
+    <Compile Include="../../src/Sefirah/Utils/PhoneNumberUtils.cs" Link="PhoneNumberUtils.cs" />
+    <Compile Include="../../src/Sefirah/Utils/ContactHelper.cs" Link="ContactHelper.cs" />
+    <Compile Include="../../src/Sefirah/Data/Models/DialResult.cs" Link="DialResult.cs" />
+    <Compile Include="../../src/Sefirah/Services/DialSubmission.cs" Link="DialSubmission.cs" />
+    <Compile Include="../../src/Sefirah/Services/PendingExternalActivation.cs" Link="PendingExternalActivation.cs" />
+    <Compile Include="../../src/Sefirah/Services/ExternalDialCoordinator.cs" Link="ExternalDialCoordinator.cs" />
+  </ItemGroup>
+</Project>

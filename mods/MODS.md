@@ -60,9 +60,13 @@ Mody se nasazují **v pořadí 0001 → 0006** (pořadí commitů). Pozdější 
 - **Soubory:** settings (jako 0003), `ViewModels/CallsPageViewModel.cs`, `Views/CallsPage.xaml(.cs)`.
 - **Test:** vypnout export → soubory se přestanou aktualizovat.
 
+### 0007 – Bezpečné externí vytáčení a stav požadavku
+- **Co:** striktní validace telefonních cílů, viditelný stav a zrušení čekání na zařízení; výsledek rozlišuje předání transportu od chyby. Existující volba okamžitého vytáčení zůstává zachována.
+- **Soubory a hranice testů:** viz `docs/task2/README.md`. Záložní patch se vytvoří až po merge standardním postupem; na této větvi není regenerován.
+- **Test bez telefonu:** spusť kontroly v `tests/Sefirah.LogicChecks`; nevytáčej skutečné číslo bez samostatného povolení.
 ## Připravené, zatím neimplementované
 
-- **Auto-ukládání volaných lidí do Google Contacts** (HubSpot / Lusha / Apollo přes nové Chrome rozšíření, skupina „base.com klienti“). Specifikace: `Claude Done Work\Automatizace a Nastroje\2026-11-10 Sefirah Dialer Paste\SPEC-Sefirah-auto-contacts.md`. Dělat jako samostatný PR `feat/auto-contacts`, po merge přidat jako mod 0007.
+- **Auto-ukládání volaných lidí do Google Contacts** (HubSpot / Lusha / Apollo přes nové Chrome rozšíření, skupina „base.com klienti“). Specifikace: `Claude Done Work\Automatizace a Nastroje\2026-11-10 Sefirah Dialer Paste\SPEC-Sefirah-auto-contacts.md`. Dělat jako samostatný PR `feat/auto-contacts`, po merge přidat jako další dostupný mod.
 
 ## Build a instalace (co dělá Build-Install.cmd)
 
@@ -70,3 +74,5 @@ Mody se nasazují **v pořadí 0001 → 0006** (pořadí commitů). Pozdější 
 - `mrmsupport.dll` z NuGet balíčku `microsoft.windows.sdk.buildtools` (Windows SDK není potřeba).
 - Výstup se kopíruje do `C:\Users\s.grolik\Apps\Sefirah` a registruje přes `Add-AppxPackage -Register` (Developer Mode musí být zapnutý). Identita zůstává `shrimqy.Seki-PhoneLink`, takže párování a data zůstanou. Windows nepřeinstaluje stejnou verzi, proto skript zvedá poslední číslo verze v kopii manifestu.
 - Návrat na oficiální verzi: `Get-AppxPackage shrimqy.Seki-PhoneLink | Remove-AppxPackage`, pak Sefirah z Microsoft Store (párování se ztratí).
+
+Poznámka k Task 2 (logický mod 0007): implementace a review opravy tvoří více navazujících commitů. Updater je přehraje v pořadí historie; po merge exportujte celou sérii, ne pouze první feature commit. Čísla nových patch souborů stanoví export podle skutečného počtu commitů.

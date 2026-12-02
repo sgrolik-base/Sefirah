@@ -1,3 +1,4 @@
+using Sefirah.Services;
 using System.Collections.Concurrent;
 using Sefirah.Data.AppDatabase.Repository;
 using Sefirah.Data.Models;
@@ -185,45 +186,36 @@ public sealed class PhoneLineService(
         }
     }
 
-    public async Task DialAsync(string phoneNumber, CancellationToken cancellationToken = default)
+    public async Task<DialResult> DialAsync(string phoneNumber, CancellationToken cancellationToken = default, string? expectedDeviceId = null, string? expectedTransportId = null)
     {
-        if (string.IsNullOrEmpty(ActiveTransportId) || ActiveDevice is null)
-            return;
-
-        var line = FindLineByTransport(ActiveTransportId);
-        if (line is null)
-        {
-            logger.Debug($"No dialable line for transport {ActiveTransportId}");
-            return;
-        }
-
-        try
-        {
-            if (!supportsCallControl)
+        var device = ActiveDevice;
+        var transport = device?.CallsTransportDeviceId;
+        if (expectedDeviceId is not null && expectedDeviceId != device?.Id)
+            return new(DialOutcome.Cancelled, "The active phone changed.");
+        if (expectedTransportId is not null && !string.Equals(expectedTransportId, transport, StringComparison.OrdinalIgnoreCase))
+            return new(DialOutcome.Cancelled, "The phone transport changed.");
+        var line = string.IsNullOrEmpty(transport) ? null : FindLineByTransport(transport);
+        global::Windows.ApplicationModel.Calls.PhoneCall? phoneCall = null;
+        return await DialSubmission.ExecuteAsync(device is not null, !string.IsNullOrEmpty(transport), line is not null,
+            async () =>
             {
-                // contract v5
-                line.Dial(phoneNumber, phoneNumber);
-                return;
-            }
-
-            var result = await line.DialWithResultAsync(phoneNumber, phoneNumber);
-            var phoneCall = result.DialedCall;
-
-            if (phoneCall is null)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (ActiveDevice?.Id != device?.Id || ActiveTransportId != transport)
+                    throw new OperationCanceledException();
+                if (!supportsCallControl) { line!.Dial(phoneNumber, phoneNumber); return true; }
+                var result = await line!.DialWithResultAsync(phoneNumber, phoneNumber);
+                phoneCall = result?.DialedCall;
+                return phoneCall is not null;
+            },
+            async () =>
             {
-                logger.Warn($"DialWithResultAsync succeeded but returned null call for {phoneNumber}");
-                return;
-            }
-
-            await phoneCall.ChangeAudioDeviceAsync(PhoneCallAudioDevice.LocalDevice);
-            CallStateChanged?.Invoke(this, new PhoneCall(phoneCall, ActiveTransportId));
-        }
-        catch (Exception ex)
-        {
-            logger.Error("DialAsync failed", ex);
-        }
+                if (phoneCall is null) return true;
+                PhoneCallOperationStatus audioStatus;
+                try { audioStatus = await phoneCall.ChangeAudioDeviceAsync(PhoneCallAudioDevice.LocalDevice); }
+                finally { CallStateChanged?.Invoke(this, new PhoneCall(phoneCall, transport!)); }
+                return audioStatus == PhoneCallOperationStatus.Succeeded;
+            }, cancellationToken);
     }
-
     private async void OnActiveDeviceChanged(object? sender, PairedDevice? device)
     {
         refreshCts?.Cancel();
