@@ -77,6 +77,21 @@
                     <ToggleSwitch IsOn="{x:Bind ViewModel.ExportCallLog, Mode=TwoWay}" />
                 </wuc:SettingsCard>
 
+                <!--  Call Cockpit events -->
+                <wuc:SettingsCard Description="Sends dial, ringing, active and ended events to the local Call Cockpit and logs them to call-events.jsonl" Header="Send call events to Call Cockpit">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE717;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <ToggleSwitch IsOn="{x:Bind ViewModel.SendCallEvents, Mode=TwoWay}" />
+                </wuc:SettingsCard>
+
+                <wuc:SettingsCard Description="Only http://127.0.0.1 or http://localhost addresses are used" Header="Call Cockpit URL">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE71B;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <TextBox MinWidth="300" Text="{x:Bind ViewModel.CallCockpitUrl, Mode=TwoWay}" />
+                </wuc:SettingsCard>
+
                 <!--  Backdrop material -->
                 <wuc:SettingsCard Header="{helpers:ResourceString Name=BackdropMaterial}">
                     <wuc:SettingsCard.HeaderIcon>

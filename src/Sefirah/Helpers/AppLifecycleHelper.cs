@@ -131,6 +131,7 @@ public static class AppLifecycleHelper
                 .AddFeature<IPlaySoundFeature, PlaySoundFeature>()
                 .AddFeature<IActionFeature, ActionFeature>()
                 .AddSingleton<IFileTransferService, FileTransferService>()
+                .AddSingleton<CallEventPublisher>()
                 .AddFeature<ISmsFeature, SmsFeature>()
                 .AddFeature<ICallFeature, CallFeature>()
 
