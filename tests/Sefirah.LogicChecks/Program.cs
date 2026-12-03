@@ -38,5 +38,6 @@ Check("numeric contact has no initials", ContactHelper.GetInitials("+1 202 555 0
 ActivationChecks.Run(Check);
 await CoordinatorChecks.Run(Check);
 await DialSubmissionChecks.Run(Check);
+CallEventChecks.Run(Check);
 Console.WriteLine($"{total - failures}/{total} passed; {failures} failed");
 return failures == 0 ? 0 : 1;

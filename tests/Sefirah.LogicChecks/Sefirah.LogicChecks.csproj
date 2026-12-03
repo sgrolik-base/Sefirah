@@ -9,5 +9,7 @@
     <Compile Include="../../src/Sefirah/Services/DialSubmission.cs" Link="DialSubmission.cs" />
     <Compile Include="../../src/Sefirah/Services/PendingExternalActivation.cs" Link="PendingExternalActivation.cs" />
     <Compile Include="../../src/Sefirah/Services/ExternalDialCoordinator.cs" Link="ExternalDialCoordinator.cs" />
+    <Compile Include="../../src/Sefirah/Data/Enums/CallingPhoneCallStatus.cs" Link="CallingPhoneCallStatus.cs" />
+    <Compile Include="../../src/Sefirah/Services/CallEventTracker.cs" Link="CallEventTracker.cs" />
   </ItemGroup>
 </Project>
