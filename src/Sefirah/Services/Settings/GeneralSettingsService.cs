@@ -59,6 +59,18 @@ internal sealed partial class GeneralSettingsService : BaseObservableJsonSetting
         set => Set(value);
     }
 
+    public bool SendCallEvents
+    {
+        get => Get(true);
+        set => Set(value);
+    }
+
+    public string CallCockpitUrl
+    {
+        get => Get(CallEventPayload.DefaultUrl);
+        set => Set(value);
+    }
+
     public Theme Theme
     {
         get => Get(Theme.Default);

@@ -195,6 +195,33 @@ public sealed partial class GeneralViewModel : BaseViewModel
 
     public string CallLogExportFolder => CallLogExporter.ExportFolder;
 
+    public bool SendCallEvents
+    {
+        get => UserSettingsService.GeneralSettingsService.SendCallEvents;
+        set
+        {
+            if (value != UserSettingsService.GeneralSettingsService.SendCallEvents)
+            {
+                UserSettingsService.GeneralSettingsService.SendCallEvents = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public string CallCockpitUrl
+    {
+        get => UserSettingsService.GeneralSettingsService.CallCockpitUrl;
+        set
+        {
+            var url = value?.Trim() ?? string.Empty;
+            if (url != UserSettingsService.GeneralSettingsService.CallCockpitUrl)
+            {
+                UserSettingsService.GeneralSettingsService.CallCockpitUrl = url;
+                OnPropertyChanged();
+            }
+        }
+    }
+
     public Dictionary<int, string> CallLogRetentionTypes { get; } = new()
     {
         { 0, "Keep (no purge)" },

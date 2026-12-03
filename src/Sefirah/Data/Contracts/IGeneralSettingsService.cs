@@ -35,6 +35,16 @@ public interface IGeneralSettingsService : IBaseSettingsService, INotifyProperty
     bool ExportCallLog { get; set; }
 
     /// <summary>
+    /// Gets or sets whether call events (dial, ringing, active, ended) are sent to the local Call Cockpit.
+    /// </summary>
+    bool SendCallEvents { get; set; }
+
+    /// <summary>
+    /// Gets or sets the Call Cockpit endpoint (only http://127.0.0.1 or http://localhost is used).
+    /// </summary>
+    string CallCockpitUrl { get; set; }
+
+    /// <summary>
     /// Gets or sets how many days of call history the export and finished (Done/Failed) outbox entries keep. 0 = keep (no purge).
     /// </summary>
     int CallLogRetentionDays { get; set; }
