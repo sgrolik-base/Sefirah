@@ -4,7 +4,7 @@ using Sefirah.Services;
 
 static class CallEventChecks
 {
-    public static void Run(Action<string, bool> check)
+    public static async Task Run(Action<string, bool> check)
     {
         var now = new DateTimeOffset(2026, 12, 3, 10, 15, 0, TimeSpan.FromHours(1));
         var tracker = new CallEventTracker();
@@ -52,14 +52,61 @@ static class CallEventChecks
             && CallEventPayload.TypeForStatus(CallingPhoneCallStatus.Held) is null
             && CallEventPayload.TypeForStatus(CallingPhoneCallStatus.Unknown) is null);
 
-        var keyed = tracker.CallIdForKey("call_dev_123", CallEventPayload.Ringing);
-        tracker.Observe(keyed, CallEventPayload.Ringing, "+12025550123", null, now);
-        check("keyed call reuses id until type repeats", tracker.CallIdForKey("call_dev_123", CallEventPayload.Ended) == keyed);
-        var keyedAgain = tracker.CallIdForKey("call_dev_123", CallEventPayload.Ringing);
-        check("keyed call repeating ringing starts a new call", keyedAgain != keyed);
-        tracker.Observe(keyedAgain, CallEventPayload.Ringing, "+12025550123", null, now);
-        tracker.Observe(keyedAgain, CallEventPayload.Ended, "+12025550123", null, now);
-        check("keyed call after ended gets a new id", tracker.CallIdForKey("call_dev_123", CallEventPayload.Active) != keyedAgain);
+        var keyed = tracker.CallIdForKey("call_dev_123", CallEventPayload.Ringing, now);
+        check("keyed call reuses id for the next type", tracker.CallIdForKey("call_dev_123", CallEventPayload.Active, now.AddSeconds(5)) == keyed);
+        check("keyed call repeating ringing within 60 s keeps the id",
+            tracker.CallIdForKey("call_dev_123", CallEventPayload.Ringing, now.AddSeconds(30)) == keyed);
+        var afterGap = tracker.CallIdForKey("call_dev_123", CallEventPayload.Ringing, now.AddSeconds(91));
+        check("keyed call after a gap over 60 s gets a new id", afterGap != keyed);
+        check("keyed ended uses the open id", tracker.CallIdForKey("call_dev_123", CallEventPayload.Ended, now.AddSeconds(95)) == afterGap);
+        check("keyed ringing after ended gets a new id", tracker.CallIdForKey("call_dev_123", CallEventPayload.Ringing, now.AddSeconds(96)) != afterGap);
+
+        var keys = new CallEventTracker();
+        for (var i = 0; i < 1000; i++)
+            keys.CallIdForKey("call_dev_" + i, CallEventPayload.Active, now);
+        check("open keys capped at 256", keys.OpenKeyCount == 256);
+        keys.CallIdForKey("call_dev_new", CallEventPayload.Active, now.AddSeconds(61));
+        check("idle open keys expire", keys.OpenKeyCount == 1);
+
+        var dirs = new CallEventTracker();
+        check("first-seen ended uses the given direction",
+            dirs.Observe("m1", CallEventPayload.Ended, "+12025550123", null, now, CallEventPayload.Incoming)?.Direction == "incoming");
+        dirs.Observe("b1", CallEventPayload.Active, null, null, now);
+        check("unknown direction learned later",
+            dirs.Observe("b1", CallEventPayload.Ended, null, null, now, CallEventPayload.Incoming)?.Direction == "incoming");
+        dirs.Observe("b2", CallEventPayload.Dial, null, null, now);
+        check("known direction sticks", dirs.Observe("b2", CallEventPayload.Ended, null, null, now, CallEventPayload.Incoming)?.Direction == "outgoing");
+
+        var order = new List<int>();
+        var queue = new CallEventQueue(_ => order.Add(-1));
+        queue.Enqueue(async () => { await Task.Delay(50); order.Add(1); });
+        queue.Enqueue(() => { order.Add(2); return Task.CompletedTask; });
+        queue.Enqueue(() => throw new InvalidOperationException());
+        queue.Enqueue(async () => { await Task.Yield(); order.Add(3); });
+        queue.Complete();
+        await queue.Completion;
+        check("queue runs items in FIFO order and survives a failure", order.SequenceEqual([1, 2, -1, 3]));
+
+        var dir = Path.Combine(Path.GetTempPath(), "sefirah-logic-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var log = Path.Combine(dir, "call-events.jsonl");
+            check("rotated path", CallEventLogFile.RotatedPath(log) == Path.Combine(dir, "call-events.1.jsonl"));
+            check("rotation only above the limit", !CallEventLogFile.NeedsRotation(10, 10) && CallEventLogFile.NeedsRotation(11, 10));
+            check("default limit is 5 MB", CallEventLogFile.MaxBytes == 5 * 1024 * 1024);
+            File.WriteAllText(CallEventLogFile.RotatedPath(log), "old\n");
+            await CallEventLogFile.AppendLineAsync(log, "aaaaaaaaaa", 11);
+            await CallEventLogFile.AppendLineAsync(log, "b", 11);
+            check("small file is appended, not rotated", File.ReadAllText(log) == "aaaaaaaaaa\nb\n");
+            await CallEventLogFile.AppendLineAsync(log, "c", 11);
+            check("large file rotates to .1 and a new file starts",
+                File.ReadAllText(log) == "c\n" && File.ReadAllText(CallEventLogFile.RotatedPath(log)) == "aaaaaaaaaa\nb\n");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
 
         check("default URL allowed", CallEventPayload.IsAllowedUrl(CallEventPayload.DefaultUrl));
         check("localhost URL allowed", CallEventPayload.IsAllowedUrl("http://LOCALHOST:9000/x"));

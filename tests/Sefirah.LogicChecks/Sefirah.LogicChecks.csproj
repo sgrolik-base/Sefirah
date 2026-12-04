@@ -30,5 +30,6 @@
     <Compile Include="../../src/Sefirah/Services/Integrations/Compass/*.cs" LinkBase="Compass" />
     <Compile Include="../../src/Sefirah/Data/Enums/CallingPhoneCallStatus.cs" Link="CallingPhoneCallStatus.cs" />
     <Compile Include="../../src/Sefirah/Services/CallEventTracker.cs" Link="CallEventTracker.cs" />
+    <Compile Include="../../src/Sefirah/Services/CallEventQueue.cs" Link="CallEventQueue.cs" />
   </ItemGroup>
 </Project>

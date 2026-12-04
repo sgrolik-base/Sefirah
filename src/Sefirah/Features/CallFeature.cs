@@ -37,7 +37,7 @@ public class CallFeature(
         if (callInfo.CallState is CallState.InProgress)
         {
             var callTag = BuildCallTag(device.Id, callInfo.PhoneNumber);
-            PublishCallInfoEvent(callTag, CallEventPayload.Active, callInfo.PhoneNumber, callInfo.ContactInfo?.DisplayName);
+            PublishCallInfoEvent(callTag, CallEventPayload.Active, null, callInfo.PhoneNumber, callInfo.ContactInfo?.DisplayName);
             await platformNotificationHandler.RemoveNotificationByTag(callTag);
             return;
         }
@@ -55,7 +55,7 @@ public class CallFeature(
                 callInfo.ContactInfo?.DisplayName);
 
             PublishCallInfoEvent(callTag, callInfo.CallState is CallState.Ringing ? CallEventPayload.Ringing : CallEventPayload.Ended,
-                callInfo.PhoneNumber, contact.DisplayName);
+                CallEventPayload.Incoming, callInfo.PhoneNumber, contact.DisplayName);
 
             var icon = contact.HasAvatar ? await contact.GetToastAvatarUriAsync() : null;
             var title = callInfo.CallState is CallState.Ringing ? "CallIncoming".GetLocalizedResource() : "CallMissed".GetLocalizedResource();
@@ -69,22 +69,35 @@ public class CallFeature(
 
     private static string BuildCallTag(string deviceId, string phoneNumber) => $"call_{deviceId}_{phoneNumber}";
 
-    private void PublishCallInfoEvent(string callTag, string type, string phoneNumber, string? displayName) =>
-        callEvents.Publish(callEvents.CallIdForKey(callTag, type), type, phoneNumber, displayName);
+    private void PublishCallInfoEvent(string callTag, string type, string? direction, string phoneNumber, string? displayName)
+    {
+        if (callEvents.IsEnabled)
+            callEvents.Publish(callEvents.CallIdForKey(callTag, type), type, direction, phoneNumber, displayName);
+    }
 
-    /// <summary>Sends the call event matching the call's current status (once per type and call); never throws.</summary>
-    private async Task PublishCallEventAsync(IPhoneCall call)
+    /// <summary>
+    /// Queues the call event matching the call's current status (once per type and call); never throws.
+    /// The status is read now, so events are queued in the order they are observed; number and name are resolved on the queue.
+    /// </summary>
+    private void PublishCallEvent(IPhoneCall call)
     {
         try
         {
-            var type = CallEventPayload.TypeForStatus(call.Status);
+            var status = call.Status;
+            var type = CallEventPayload.TypeForStatus(status);
             var callId = call.CallId;
             if (type is null || !callEvents.IsEnabled || callEvents.WasSent(callId, type))
                 return;
 
-            var info = await call.GetPhoneCallInfoAsync();
-            var contact = contactRepository.GetContact(ResolveDeviceId(call), info.PhoneNumber, info.DisplayName);
-            callEvents.Publish(callId, type, info.PhoneNumber, contact.DisplayName);
+            var direction = status is CallingPhoneCallStatus.Incoming || ringingCalls.ContainsKey(callId) ? CallEventPayload.Incoming
+                : status is CallingPhoneCallStatus.Dialing ? CallEventPayload.Outgoing
+                : null;
+            callEvents.Publish(callId, type, direction, async () =>
+            {
+                var info = await call.GetPhoneCallInfoAsync();
+                var contact = contactRepository.GetContact(ResolveDeviceId(call), info.PhoneNumber, info.DisplayName);
+                return (info.PhoneNumber, contact.DisplayName);
+            });
         }
         catch (Exception ex)
         {
@@ -95,16 +108,20 @@ public class CallFeature(
     private void OnTrackedCallStatusChanged(object? sender, EventArgs e)
     {
         if (sender is IPhoneCall call)
-            _ = PublishCallEventAsync(call);
+            PublishCallEvent(call);
     }
 
-    /// <summary>Keeps a ringing call alive until it ends so a missed or rejected call still sends "ended".</summary>
+    /// <summary>
+    /// Keeps a ringing call alive until it ends so a missed or rejected call still sends "ended".
+    /// Subscribes first, then re-reads the status, so a call that ends right away is not missed.
+    /// </summary>
     private bool WatchRingingCall(IPhoneCall call)
     {
         if (!callEvents.IsEnabled || !ringingCalls.TryAdd(call.CallId, call))
             return false;
 
         call.StatusChanged += OnRingingCallStatusChanged;
+        OnRingingCallStatusChanged(call, EventArgs.Empty);
         return true;
     }
 
@@ -113,7 +130,7 @@ public class CallFeature(
         if (sender is not IPhoneCall call)
             return;
 
-        _ = PublishCallEventAsync(call);
+        PublishCallEvent(call);
         if (call.Status is CallingPhoneCallStatus.Ended or CallingPhoneCallStatus.Lost
             && ringingCalls.TryRemove(call.CallId, out _))
             call.Dispose();
@@ -122,23 +139,26 @@ public class CallFeature(
     private async void OnPhoneLineCallStateChanged(object? sender, IPhoneCall call)
     {
         var callId = call.CallId;
-        _ = PublishCallEventAsync(call);
         try
         {
             switch (call.Status)
             {
                 case CallingPhoneCallStatus.Ended:
                 case CallingPhoneCallStatus.Lost:
+                    PublishCallEvent(call);
                     await platformNotificationHandler.RemoveNotificationsByTagAndGroup(callId, Constants.Notification.IncomingPhoneCallGroup);
                     call.Dispose();
                     break;
 
                 case CallingPhoneCallStatus.Incoming:
                 {
+                    var watched = WatchRingingCall(call);
+                    if (!watched)
+                        PublishCallEvent(call);
                     var title = "CallIncoming".GetLocalizedResource();
                     var (displayName, _, avatarUri) = await GetContactInfoAsync(call);
                     var transportDeviceId = call.TransportDeviceId;
-                    if (!WatchRingingCall(call))
+                    if (!watched)
                         call.Dispose();
                     try
                     {
@@ -152,6 +172,9 @@ public class CallFeature(
                 }
 
                 default:
+                    // Subscribe before the UI-thread hop, then re-read the status, so a call that ends meanwhile still sends "ended".
+                    call.StatusChanged += OnTrackedCallStatusChanged;
+                    PublishCallEvent(call);
                     await App.MainWindow.DispatcherQueue.EnqueueAsync(async () =>
                     {
                         try
@@ -184,7 +207,6 @@ public class CallFeature(
                             }
 
                             newSession.SessionEnded += OnSessionEnded;
-                            call.StatusChanged += OnTrackedCallStatusChanged;
 
                             // Keep the currently active (non-held) call in the primary slot.
                             // When a second call arrives and becomes active, promote it to primary.
@@ -213,7 +235,9 @@ public class CallFeature(
         catch (Exception ex)
         {
             logger.Warn($"Failed to handle call state change for {callId}.", ex);
-            call.Dispose();
+            // A watched ringing call stays alive until it ends; the watcher disposes it.
+            if (!(ringingCalls.TryGetValue(callId, out var watchedCall) && ReferenceEquals(watchedCall, call)))
+                call.Dispose();
         }
     }
 
@@ -225,7 +249,7 @@ public class CallFeature(
             return;
         }
 
-        callEvents.Publish(endedCallId, CallEventPayload.Ended, null, null);
+        callEvents.Publish(endedCallId, CallEventPayload.Ended, null, null, null);
 
         var sessionsChanged = false;
 

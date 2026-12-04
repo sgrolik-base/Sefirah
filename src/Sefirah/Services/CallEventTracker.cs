@@ -29,6 +29,9 @@ public static class CallEventPayload
     public const string Active = "active";
     public const string Ended = "ended";
 
+    public const string Incoming = "incoming";
+    public const string Outgoing = "outgoing";
+
     public const string DefaultUrl = "http://127.0.0.1:8787/api/call-event";
 
     private const int MaxNameLength = 200;
@@ -76,10 +79,13 @@ public sealed class CallEventTracker
 {
     private const int MaxCalls = 256;
 
+    /// <summary>Events for the same key closer together than this belong to the same call.</summary>
+    public static readonly TimeSpan KeyWindow = TimeSpan.FromSeconds(60);
+
     private sealed class CallState
     {
         public readonly HashSet<string> Sent = [];
-        public string Direction = "outgoing";
+        public string? Direction;
         public string Number = string.Empty;
         public string? ContactName;
     }
@@ -87,7 +93,12 @@ public sealed class CallEventTracker
     private readonly Lock gate = new();
     private readonly Dictionary<string, CallState> calls = new(StringComparer.Ordinal);
     private readonly Queue<string> order = new();
-    private readonly Dictionary<string, string> openCallIdByKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Id, DateTimeOffset LastSeen)> openCallIdByKey = new(StringComparer.Ordinal);
+
+    public int OpenKeyCount
+    {
+        get { lock (gate) return openCallIdByKey.Count; }
+    }
 
     public bool WasSent(string callId, string type)
     {
@@ -97,16 +108,17 @@ public sealed class CallEventTracker
 
     /// <summary>
     /// Returns the event to send, or null when this type was already sent for the call.
-    /// Direction is incoming when the call was first seen ringing, otherwise outgoing.
+    /// Direction comes from the caller (null = unknown), else ringing means incoming and dial outgoing;
+    /// the first known direction sticks, and "outgoing" is used only while none is known.
     /// Number and contact name seen earlier fill in later events that lack them.
     /// </summary>
-    public CallEvent? Observe(string callId, string type, string? rawNumber, string? displayName, DateTimeOffset now)
+    public CallEvent? Observe(string callId, string type, string? rawNumber, string? displayName, DateTimeOffset now, string? direction = null)
     {
         lock (gate)
         {
             if (!calls.TryGetValue(callId, out var state))
             {
-                state = new CallState { Direction = type == CallEventPayload.Ringing ? "incoming" : "outgoing" };
+                state = new CallState();
                 calls[callId] = state;
                 order.Enqueue(callId);
                 while (order.Count > MaxCalls)
@@ -120,32 +132,41 @@ public sealed class CallEventTracker
             if (number.Length > 0)
                 state.Number = number;
             state.ContactName = CallEventPayload.ContactNameOrNull(displayName) ?? state.ContactName;
-
-            if (type == CallEventPayload.Ended)
+            state.Direction ??= direction ?? type switch
             {
-                foreach (var key in openCallIdByKey.Where(p => p.Value == callId).Select(p => p.Key).ToList())
-                    openCallIdByKey.Remove(key);
-            }
+                CallEventPayload.Ringing => CallEventPayload.Incoming,
+                CallEventPayload.Dial => CallEventPayload.Outgoing,
+                _ => null,
+            };
 
-            return new CallEvent(1, "sefirah", callId, type, state.Direction, state.Number, state.ContactName,
+            return new CallEvent(1, "sefirah", callId, type, state.Direction ?? CallEventPayload.Outgoing, state.Number, state.ContactName,
                 CallEventPayload.FormatTimestamp(now));
         }
     }
 
     /// <summary>
     /// Call id for sources without one (e.g. phone app call notifications keyed by device + number).
-    /// Reuses the open call for the key unless it already sent this type, in which case a new call starts.
+    /// Reuses the open call for the key while its events are at most <see cref="KeyWindow"/> apart;
+    /// "ended" closes the call, so only "ended" or a longer gap starts a new call_id.
+    /// Keys idle longer than the window are dropped and at most MaxCalls keys are kept.
     /// </summary>
-    public string CallIdForKey(string key, string type)
+    public string CallIdForKey(string key, string type, DateTimeOffset now)
     {
         lock (gate)
         {
-            if (openCallIdByKey.TryGetValue(key, out var id)
-                && !(calls.TryGetValue(id, out var state) && state.Sent.Contains(type)))
-                return id;
+            foreach (var stale in openCallIdByKey.Where(p => now - p.Value.LastSeen > KeyWindow).Select(p => p.Key).ToList())
+                openCallIdByKey.Remove(stale);
 
-            id = "sefirah-" + Guid.NewGuid().ToString("N");
-            openCallIdByKey[key] = id;
+            var id = openCallIdByKey.TryGetValue(key, out var open) ? open.Id : "sefirah-" + Guid.NewGuid().ToString("N");
+            if (type == CallEventPayload.Ended)
+            {
+                openCallIdByKey.Remove(key);
+                return id;
+            }
+
+            openCallIdByKey[key] = (id, now);
+            while (openCallIdByKey.Count > MaxCalls)
+                openCallIdByKey.Remove(Enumerable.MinBy(openCallIdByKey, p => p.Value.LastSeen).Key);
             return id;
         }
     }
