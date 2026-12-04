@@ -63,27 +63,38 @@ public static class SalesCockpit
 
 /// <summary>
 /// Lets the Sales tab take focus once per call when it starts ringing (incoming) or dialing (outgoing). Thread-safe.
+/// A key may switch again after <see cref="RepeatAfter"/>: phone-app calls are keyed by number, and a declined
+/// call may never send the message that would clear its key.
 /// </summary>
 public sealed class SalesAutoSwitchGate
 {
     private const int MaxCalls = 64;
-    private readonly HashSet<string> seen = new(StringComparer.Ordinal);
+    public static readonly TimeSpan RepeatAfter = TimeSpan.FromSeconds(60);
+    private readonly Dictionary<string, DateTime> seen = new(StringComparer.Ordinal);
     private readonly Queue<string> order = new();
     private readonly Lock gate = new();
 
     public static bool IsCallStart(CallingPhoneCallStatus status) =>
         status is CallingPhoneCallStatus.Incoming or CallingPhoneCallStatus.Dialing;
 
-    public bool ShouldSwitch(bool enabled, string? callKey, CallingPhoneCallStatus status)
+    public bool ShouldSwitch(bool enabled, string? callKey, CallingPhoneCallStatus status, DateTime? now = null)
     {
         if (!enabled || string.IsNullOrEmpty(callKey) || !IsCallStart(status))
             return false;
 
+        var time = now ?? DateTime.UtcNow;
         lock (gate)
         {
-            if (!seen.Add(callKey))
-                return false;
-            order.Enqueue(callKey);
+            if (seen.TryGetValue(callKey, out var last))
+            {
+                if (time - last < RepeatAfter)
+                    return false;
+            }
+            else
+            {
+                order.Enqueue(callKey);
+            }
+            seen[callKey] = time;
             while (order.Count > MaxCalls)
                 seen.Remove(order.Dequeue());
             return true;
@@ -94,6 +105,10 @@ public sealed class SalesAutoSwitchGate
     public void Forget(string callKey)
     {
         lock (gate)
-            seen.Remove(callKey);
+        {
+            // Keep the key in the trim queue (no duplicate entries); just mark it as expired.
+            if (seen.ContainsKey(callKey))
+                seen[callKey] = DateTime.MinValue;
+        }
     }
 }

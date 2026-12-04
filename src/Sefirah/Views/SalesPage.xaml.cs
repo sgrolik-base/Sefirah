@@ -7,7 +7,7 @@ using Microsoft.Web.WebView2.Core;
 namespace Sefirah.Views;
 
 /// <summary>
-/// Sales tab: the local Call Cockpit page in a WebView2 (mod 0009). The page is cached
+/// Sales tab: the local Call Cockpit page in a WebView2 (mod 0017). The page is cached
 /// (NavigationCacheMode.Required), so the cockpit keeps running across tab switches.
 /// </summary>
 public sealed partial class SalesPage : Page
@@ -128,11 +128,20 @@ public sealed partial class SalesPage : Page
         if (args.Exception is not null)
         {
             ShowUnavailable("WebView2 se nespustil", args.Exception.Message);
+            // A WebView2 that failed to start cannot be reused: Retry builds a new one.
+            WebViewHost.Children.Remove(sender);
+            webView = null;
+            try { sender.Close(); } catch (Exception) { }
             return;
         }
 
         sender.CoreWebView2.NewWindowRequested += CoreWebView2_NewWindowRequested;
         sender.CoreWebView2.LaunchingExternalUriScheme += CoreWebView2_LaunchingExternalUriScheme;
+        sender.CoreWebView2.FrameNavigationStarting += CoreWebView2_FrameNavigationStarting;
+#if !DEBUG
+        sender.CoreWebView2.Settings.AreDevToolsEnabled = false;
+        sender.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = false;
+#endif
     }
 
     private void WebView_NavigationStarting(WebView2 sender, CoreWebView2NavigationStartingEventArgs args)
@@ -143,14 +152,23 @@ public sealed partial class SalesPage : Page
 
         args.Cancel = true;
         cancelledNavigations.Add(args.NavigationId);
-        Route(action, args.Uri);
+        // Only a click may dial or open the browser; script-started navigations are just cancelled.
+        if (args.IsUserInitiated)
+            Route(action, args.Uri);
+    }
+
+    private void CoreWebView2_FrameNavigationStarting(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
+    {
+        // Frames may only show cockpit pages; nothing is routed out of a frame.
+        if (pageUri is null || SalesCockpit.Classify(args.Uri, pageUri) is not CockpitLinkAction.Allow)
+            args.Cancel = true;
     }
 
     private void CoreWebView2_NewWindowRequested(CoreWebView2 sender, CoreWebView2NewWindowRequestedEventArgs args)
     {
         // Never open a second WebView window.
         args.Handled = true;
-        if (pageUri is not null)
+        if (pageUri is not null && args.IsUserInitiated)
             Route(SalesCockpit.Classify(args.Uri, pageUri, newWindow: true), args.Uri);
     }
 
@@ -158,7 +176,7 @@ public sealed partial class SalesPage : Page
     {
         // Backup for schemes that skip NavigationStarting; no external app is launched from the WebView.
         args.Cancel = true;
-        if (pageUri is not null)
+        if (pageUri is not null && args.IsUserInitiated)
             Route(SalesCockpit.Classify(args.Uri, pageUri), args.Uri);
     }
 

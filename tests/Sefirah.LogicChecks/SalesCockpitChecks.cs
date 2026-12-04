@@ -43,5 +43,16 @@ static class SalesCockpitChecks
         for (var i = 0; i < 100; i++)
             gate.ShouldSwitch(true, "bulk-" + i, CallingPhoneCallStatus.Incoming);
         check("old keys are trimmed", gate.ShouldSwitch(true, "call-2", CallingPhoneCallStatus.Dialing));
+
+        var t0 = new DateTime(2026, 12, 4, 10, 0, 0, DateTimeKind.Utc);
+        var timed = new SalesAutoSwitchGate();
+        check("declined call: first ring switches", timed.ShouldSwitch(true, "app_d_+420111", CallingPhoneCallStatus.Incoming, t0));
+        check("declined call: same key within 60 s does not switch", !timed.ShouldSwitch(true, "app_d_+420111", CallingPhoneCallStatus.Incoming, t0.AddSeconds(59)));
+        check("declined call: next call after 60 s switches again", timed.ShouldSwitch(true, "app_d_+420111", CallingPhoneCallStatus.Incoming, t0.AddSeconds(120)));
+        timed.Forget("app_d_+420111");
+        check("ringing, missed, ringing again switches", timed.ShouldSwitch(true, "app_d_+420111", CallingPhoneCallStatus.Incoming, t0.AddSeconds(121)));
+        for (var i = 0; i < 63; i++)
+            timed.ShouldSwitch(true, "fill-" + i, CallingPhoneCallStatus.Incoming, t0.AddSeconds(122));
+        check("forgotten and re-added key is not trimmed early", !timed.ShouldSwitch(true, "app_d_+420111", CallingPhoneCallStatus.Incoming, t0.AddSeconds(123)));
     }
 }

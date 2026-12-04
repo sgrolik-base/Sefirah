@@ -36,7 +36,7 @@ public sealed partial class MainPage : Page
         InitializeComponent();
         ViewModel = Ioc.Default.GetRequiredService<MainPageViewModel>();
         DevicesViewModel = Ioc.Default.GetRequiredService<DevicesViewModel>();
-        // Starts listening for calls so the Sales tab can take focus (mod 0009).
+        // Starts listening for calls so the Sales tab can take focus (mod 0017).
         Ioc.Default.GetRequiredService<SalesTabSwitcher>();
         Loaded += MainPage_Loaded;
     }

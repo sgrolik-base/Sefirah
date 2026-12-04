@@ -5,7 +5,7 @@ using Sefirah.Views;
 namespace Sefirah.Services;
 
 /// <summary>
-/// Switches the main window to the Sales tab once per call when it starts ringing or dialing (mod 0009).
+/// Switches the main window to the Sales tab once per call when it starts ringing or dialing (mod 0017).
 /// Listens to the Bluetooth line next to CallFeature and gets phone-app call info from MessageHandler.
 /// </summary>
 public sealed class SalesTabSwitcher
