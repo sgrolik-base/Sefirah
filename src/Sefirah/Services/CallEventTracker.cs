@@ -9,7 +9,7 @@ namespace Sefirah.Services;
 /// <summary>
 /// One call event for the Call Cockpit (contract v1: dial | ringing | active | ended).
 /// </summary>
-public sealed record CallEvent(
+public sealed record CockpitCallEvent(
     [property: JsonPropertyName("v")] int V,
     [property: JsonPropertyName("source")] string Source,
     [property: JsonPropertyName("call_id")] string CallId,
@@ -68,7 +68,7 @@ public static class CallEventPayload
     public static string FormatTimestamp(DateTimeOffset time) =>
         time.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
 
-    public static string ToJson(CallEvent callEvent) => JsonSerializer.Serialize(callEvent);
+    public static string ToJson(CockpitCallEvent callEvent) => JsonSerializer.Serialize(callEvent);
 }
 
 /// <summary>
@@ -112,7 +112,7 @@ public sealed class CallEventTracker
     /// the first known direction sticks, and "outgoing" is used only while none is known.
     /// Number and contact name seen earlier fill in later events that lack them.
     /// </summary>
-    public CallEvent? Observe(string callId, string type, string? rawNumber, string? displayName, DateTimeOffset now, string? direction = null)
+    public CockpitCallEvent? Observe(string callId, string type, string? rawNumber, string? displayName, DateTimeOffset now, string? direction = null)
     {
         lock (gate)
         {
@@ -139,7 +139,7 @@ public sealed class CallEventTracker
                 _ => null,
             };
 
-            return new CallEvent(1, "sefirah", callId, type, state.Direction ?? CallEventPayload.Outgoing, state.Number, state.ContactName,
+            return new CockpitCallEvent(1, "sefirah", callId, type, state.Direction ?? CallEventPayload.Outgoing, state.Number, state.ContactName,
                 CallEventPayload.FormatTimestamp(now));
         }
     }
