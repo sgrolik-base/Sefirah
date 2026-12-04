@@ -45,6 +45,11 @@ public interface IGeneralSettingsService : IBaseSettingsService, INotifyProperty
     string CallCockpitUrl { get; set; }
 
     /// <summary>
+    /// Gets or sets whether Sefirah switches to the Sales tab when a call starts ringing or dialing.
+    /// </summary>
+    bool SwitchToSalesOnCalls { get; set; }
+
+    /// <summary>
     /// Gets or sets how many days of call history the export and finished (Done/Failed) outbox entries keep. 0 = keep (no purge).
     /// </summary>
     int CallLogRetentionDays { get; set; }

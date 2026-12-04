@@ -140,7 +140,8 @@ public sealed partial class GeneralViewModel : BaseViewModel
         { StartScreen.CallsDialer, "Calls – dialer" },
         { StartScreen.CallsHistory, "Calls – history" },
         { StartScreen.Messages, "Messages" },
-        { StartScreen.Apps, "Apps" }
+        { StartScreen.Apps, "Apps" },
+        { StartScreen.Sales, "Sales" }
     };
 
     private string selectedStartScreen;
@@ -203,6 +204,19 @@ public sealed partial class GeneralViewModel : BaseViewModel
             if (value != UserSettingsService.GeneralSettingsService.SendCallEvents)
             {
                 UserSettingsService.GeneralSettingsService.SendCallEvents = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public bool SwitchToSalesOnCalls
+    {
+        get => UserSettingsService.GeneralSettingsService.SwitchToSalesOnCalls;
+        set
+        {
+            if (value != UserSettingsService.GeneralSettingsService.SwitchToSalesOnCalls)
+            {
+                UserSettingsService.GeneralSettingsService.SwitchToSalesOnCalls = value;
                 OnPropertyChanged();
             }
         }

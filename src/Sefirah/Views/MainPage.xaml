@@ -400,6 +400,14 @@
                                 <FontIcon Glyph="&#xED35;" />
                             </NavigationViewItem.Icon>
                         </NavigationViewItem>
+                        <NavigationViewItem
+                            x:Name="SalesNavigationItem"
+                            Content="{helpers:ResourceString Name=Sales}"
+                            Tag="Sales">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE821;" />
+                            </NavigationViewItem.Icon>
+                        </NavigationViewItem>
                     </NavigationView.MenuItems>
 
                     <NavigationView.FooterMenuItems>

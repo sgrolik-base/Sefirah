@@ -23,6 +23,7 @@ public class MessageHandler(
     IBluetoothPairingService bluetoothPairingService,
     IPlaySoundFeature playSoundFeature,
     IAdbService adbService,
+    SalesTabSwitcher salesTabSwitcher,
     ILogger<MessageHandler> logger) : IMessageHandler
 {
     public async void HandleMessageAsync(PairedDevice device, SocketMessage message)
@@ -137,6 +138,7 @@ public class MessageHandler(
                     break;
 
                 case CallInfo callInfo:
+                    salesTabSwitcher.OnPhoneAppCallInfo(device, callInfo);
                     await callFeature.HandleCallInfoAsync(device, callInfo);
                     break;
 

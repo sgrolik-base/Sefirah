@@ -394,6 +394,9 @@ page.</value>
   <data name="Apps" xml:space="preserve">
     <value>Apps</value>
   </data>
+  <data name="Sales" xml:space="preserve">
+    <value>Sales</value>
+  </data>
   <data name="NewMessage" xml:space="preserve">
     <value>New message</value>
   </data>

@@ -100,6 +100,13 @@
                     <TextBox MinWidth="300" Text="{x:Bind ViewModel.CallCockpitUrl, Mode=TwoWay}" />
                 </wuc:SettingsCard>
 
+                <wuc:SettingsCard Description="When a call starts ringing or dialing, show the Sales tab (once per call)" Header="Switch to Sales on calls">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE821;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <ToggleSwitch IsOn="{x:Bind ViewModel.SwitchToSalesOnCalls, Mode=TwoWay}" />
+                </wuc:SettingsCard>
+
                 <!--  Google Contacts (F12): off until configured; saving always needs confirmation  -->
                 <wuc:SettingsCard Description="{x:Bind ViewModel.GoogleContactsStatus, Mode=OneWay}" Header="Ukládat klienty do Google Contacts">
                     <wuc:SettingsCard.HeaderIcon>

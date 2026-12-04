@@ -22,7 +22,8 @@ public enum StartScreen
     CallsDialer,
     CallsHistory,
     Messages,
-    Apps
+    Apps,
+    Sales
 }
 
 public enum NotificationFilter

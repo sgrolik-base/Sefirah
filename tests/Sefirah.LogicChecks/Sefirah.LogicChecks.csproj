@@ -31,5 +31,6 @@
     <Compile Include="../../src/Sefirah/Data/Enums/CallingPhoneCallStatus.cs" Link="CallingPhoneCallStatus.cs" />
     <Compile Include="../../src/Sefirah/Services/CallEventTracker.cs" Link="CallEventTracker.cs" />
     <Compile Include="../../src/Sefirah/Services/CallEventQueue.cs" Link="CallEventQueue.cs" />
+    <Compile Include="../../src/Sefirah/Utils/SalesCockpit.cs" Link="SalesCockpit.cs" />
   </ItemGroup>
 </Project>

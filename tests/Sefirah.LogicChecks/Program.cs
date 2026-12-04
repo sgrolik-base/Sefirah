@@ -50,5 +50,6 @@ await CrmWritebackReviewChecks.Run(Check);
 await IntegrationReviewChecks.Run(Check);
 await CompassWritebackChecks.Run(Check);
 await CallEventChecks.Run(Check);
+SalesCockpitChecks.Run(Check);
 Console.WriteLine($"{total - failures}/{total} passed; {failures} failed");
 return failures == 0 ? 0 : 1;

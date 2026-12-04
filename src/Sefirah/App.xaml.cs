@@ -258,6 +258,13 @@ public partial class App : Application
     private static long externalGeneration;
     private static DialRequestReplayGuard? dialRequestReplay;
 
+    /// <summary>A tel:/sms: link clicked inside Sefirah (Sales tab); same path as a link opened from Windows.</summary>
+    public static void OpenExternalLink(string rawUri)
+    {
+        var link = ExternalLinkParser.Parse(rawUri);
+        QueueExternalLink(link, link is null);
+    }
+
     private static void QueueExternalLink(ExternalLink? link, bool rejection)
     {
         externalGeneration++;

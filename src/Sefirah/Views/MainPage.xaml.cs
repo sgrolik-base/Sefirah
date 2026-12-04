@@ -1,4 +1,5 @@
 using Sefirah.Data.Models;
+using Sefirah.Services;
 using Sefirah.ViewModels;
 using Sefirah.ViewModels.Settings;
 using Windows.ApplicationModel.DataTransfer;
@@ -26,7 +27,8 @@ public sealed partial class MainPage : Page
         { "Settings", typeof(SettingsPage) },
         { "Calls", typeof(CallsPage) },
         { "Messages", typeof(MessagesPage) },
-        { "Apps", typeof(AppsPage) }
+        { "Apps", typeof(AppsPage) },
+        { "Sales", typeof(SalesPage) }
     };
 
     public MainPage()
@@ -34,6 +36,8 @@ public sealed partial class MainPage : Page
         InitializeComponent();
         ViewModel = Ioc.Default.GetRequiredService<MainPageViewModel>();
         DevicesViewModel = Ioc.Default.GetRequiredService<DevicesViewModel>();
+        // Starts listening for calls so the Sales tab can take focus (mod 0009).
+        Ioc.Default.GetRequiredService<SalesTabSwitcher>();
         Loaded += MainPage_Loaded;
     }
 
@@ -140,9 +144,11 @@ public sealed partial class MainPage : Page
             StartScreen.CallsDialer or StartScreen.CallsHistory => "Calls",
             StartScreen.Messages => "Messages",
             StartScreen.Apps => "Apps",
+            StartScreen.Sales => "Sales",
             _ => ApplicationData.Current.LocalSettings.Values[Constants.LocalSettings.MainNavigationSelection] as string
         };
-        var page = ViewModel.Device is not null && savedPage is not null && Pages.ContainsKey(savedPage)
+        // Sales does not need a connected phone.
+        var page = (ViewModel.Device is not null || savedPage == "Sales") && savedPage is not null && Pages.ContainsKey(savedPage)
             ? savedPage
             : "Settings";
 
@@ -176,6 +182,7 @@ public sealed partial class MainPage : Page
             "Calls" => CallsNavigationItem,
             "Messages" => MessagesNavigationItem,
             "Apps" => AppsNavigationItem,
+            "Sales" => SalesNavigationItem,
             "Settings" => MainNavigationView.SettingsItem,
             _ => MainNavigationView.SelectedItem
         };

@@ -135,6 +135,7 @@ public static class AppLifecycleHelper
                 .AddFeature<IActionFeature, ActionFeature>()
                 .AddSingleton<IFileTransferService, FileTransferService>()
                 .AddSingleton<CallEventPublisher>()
+                .AddSingleton<SalesTabSwitcher>()
                 .AddFeature<ISmsFeature, SmsFeature>()
                 .AddFeature<ICallFeature, CallFeature>()
 

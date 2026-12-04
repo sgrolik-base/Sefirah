@@ -357,6 +357,9 @@
   <data name="Apps" xml:space="preserve">
     <value>Aplikace</value>
   </data>
+  <data name="Sales" xml:space="preserve">
+    <value>Sales</value>
+  </data>
   <data name="NewMessage" xml:space="preserve">
     <value>Nová zpráva</value>
   </data>
