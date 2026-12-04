@@ -78,8 +78,8 @@ public enum LedgerState { Pending, Created }
 /// </summary>
 public sealed partial record ContactLedgerEntry(string Key, string DraftId, LedgerState State, string? ResourceName, DateTimeOffset UpdatedUtc, string? NumberKey = null);
 
-/// <summary>Result of the loopback redirect of the OAuth installed-app flow.</summary>
-public sealed record AuthorizationCallback(string? Code, string? State, string? Error);
+/// <summary>Result of the loopback redirect of the OAuth installed-app flow. <paramref name="Iss"/>: RFC 9207 issuer, when the server sends it.</summary>
+public sealed record AuthorizationCallback(string? Code, string? State, string? Error, string? Iss = null);
 
 public sealed record GoogleHttpRequest(
     string Method,

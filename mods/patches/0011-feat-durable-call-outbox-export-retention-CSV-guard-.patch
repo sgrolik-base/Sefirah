@@ -1,0 +1,705 @@
+From 4fe74cdb8e896050c3c69776b540470bd84344e2 Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:17:04 +0100
+Subject: [PATCH 11/15] feat: durable call outbox, export retention, CSV guard
+ and CI checks
+
+Mod export: squash of feat/call-outbox-retention-ci (7273582, 19a00f8) as merged in 27a60e9. Retention default Keep.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Data/Contracts/IGeneralSettingsService.cs |   5 +
+ src/Sefirah/Data/Models/CallEvent.cs          |  54 +++
+ src/Sefirah/Helpers/AppLifecycleHelper.cs     |  12 +
+ .../Services/Integrations/CallOutbox.cs       | 314 ++++++++++++++++++
+ .../Settings/GeneralSettingsService.cs        |   7 +
+ src/Sefirah/Utils/CallLogExporter.cs          |   7 +-
+ src/Sefirah/Utils/CsvSafety.cs                |  17 +
+ src/Sefirah/Utils/ExportRetention.cs          |  61 ++++
+ src/Sefirah/ViewModels/CallsPageViewModel.cs  |  30 +-
+ .../ViewModels/Settings/GeneralViewModel.cs   |  23 ++
+ src/Sefirah/Views/Settings/GeneralPage.xaml   |  11 +
+ 11 files changed, 537 insertions(+), 4 deletions(-)
+ create mode 100644 src/Sefirah/Data/Models/CallEvent.cs
+ create mode 100644 src/Sefirah/Services/Integrations/CallOutbox.cs
+ create mode 100644 src/Sefirah/Utils/CsvSafety.cs
+ create mode 100644 src/Sefirah/Utils/ExportRetention.cs
+
+diff --git a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+index 52cc0da..266a759 100644
+--- a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
++++ b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+@@ -34,6 +34,11 @@ public interface IGeneralSettingsService : IBaseSettingsService, INotifyProperty
+     /// </summary>
+     bool ExportCallLog { get; set; }
+ 
++    /// <summary>
++    /// Gets or sets how many days of call history the export and finished outbox entries keep. 0 = keep (no purge).
++    /// </summary>
++    int CallLogRetentionDays { get; set; }
++
+     /// <summary>
+     /// Gets or sets the theme for the application.
+     /// </summary>
+diff --git a/src/Sefirah/Data/Models/CallEvent.cs b/src/Sefirah/Data/Models/CallEvent.cs
+new file mode 100644
+index 0000000..a64d9cc
+--- /dev/null
++++ b/src/Sefirah/Data/Models/CallEvent.cs
+@@ -0,0 +1,54 @@
++using System.Text.Json.Serialization;
++using Sefirah.Utils;
++
++namespace Sefirah.Data.Models;
++
++public enum CallDirection { Incoming, Outgoing }
++
++/// <summary>
++/// One phone-call fact for integrations (F09). Durable identity is <see cref="DeviceId"/> + <see cref="CallLogId"/>;
++/// <see cref="EventVersion"/> increases when the same call is re-imported with different content (e.g. updated duration).
++/// Carries only the technical state reported by the phone (Android call-log type). The business outcome of a call
++/// is entered by a human in the CRM step and is never derived from duration here.
++/// </summary>
++public sealed record CallEvent(
++    string DeviceId,
++    long CallLogId,
++    int EventVersion,
++    string Number,
++    CallDirection Direction,
++    DateTimeOffset StartUtc,
++    long DurationSeconds,
++    string TechnicalState,
++    string? CrmContextRef)
++{
++    [JsonIgnore]
++    public string DurableKey => GetKey(DeviceId, CallLogId);
++
++    /// <summary>Same key format as <c>CallLogEntity.GetKey</c>, so the outbox and the app database agree on identity.</summary>
++    public static string GetKey(string deviceId, long callLogId) => $"{deviceId}:{callLogId}";
++
++    /// <param name="technicalState">The phone's call-log type name (<c>CallLogType.ToString()</c>), e.g. Outgoing, Missed.</param>
++    /// <param name="crmContextRef">Optional opaque reference to a CRM context (never a name or phone number).</param>
++    public static CallEvent Create(
++        string deviceId,
++        long callLogId,
++        string phoneNumber,
++        bool isOutgoing,
++        string technicalState,
++        long timestampMillis,
++        long durationSeconds,
++        string? crmContextRef = null) => new(
++            deviceId,
++            callLogId,
++            1,
++            PhoneNumberUtils.CleanDialInput(phoneNumber),
++            isOutgoing ? CallDirection.Outgoing : CallDirection.Incoming,
++            DateTimeOffset.FromUnixTimeMilliseconds(timestampMillis),
++            durationSeconds,
++            technicalState,
++            crmContextRef);
++
++    /// <summary>True when everything except <see cref="EventVersion"/> matches.</summary>
++    public bool HasSameContent(CallEvent other) => this with { EventVersion = 0 } == other with { EventVersion = 0 };
++}
+diff --git a/src/Sefirah/Helpers/AppLifecycleHelper.cs b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+index ec52ecb..74c3973 100644
+--- a/src/Sefirah/Helpers/AppLifecycleHelper.cs
++++ b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+@@ -7,6 +7,7 @@ using Sefirah.Platforms.Windows;
+ using Sefirah.Platforms.Desktop;
+ #endif
+ using Sefirah.Services;
++using Sefirah.Services.Integrations;
+ using Sefirah.Services.Transfer;
+ using Sefirah.Services.Integrations.GoogleContacts;
+ using Sefirah.Services.Settings;
+@@ -141,6 +142,17 @@ public static class AppLifecycleHelper
+                 .AddSingleton<IScreenMirrorService, ScreenMirrorService>()
+                 .AddSingleton(_ => new ContactContextStore(TimeProvider.System))
+                 .AddGoogleContacts()
++                // Call-event outbox (F09). No sink is registered: nothing is sent anywhere until an integration is configured.
++                .AddSingleton(sp =>
++                {
++                    var outbox = new CallOutbox(Path.Combine(ApplicationData.Current.LocalFolder.Path, "Integrations", "call-outbox.json"));
++                    // Path and exception type only, never file content (it holds phone numbers).
++                    if (outbox.CorruptBackupPath is not null)
++                        sp.GetRequiredService<ILogger>().LogWarning("Call outbox file was unreadable; kept a copy at {Path}. New call events will be reconciled before any send.", outbox.CorruptBackupPath);
++                    if (outbox.LoadError is not null)
++                        sp.GetRequiredService<ILogger>().LogWarning("Call outbox file could not be opened ({Error}); it is left untouched and the load is retried before each use.", outbox.LoadError);
++                    return outbox;
++                })
+ 
+                 // ViewModels
+                 .AddSingleton<MainPageViewModel>()
+diff --git a/src/Sefirah/Services/Integrations/CallOutbox.cs b/src/Sefirah/Services/Integrations/CallOutbox.cs
+new file mode 100644
+index 0000000..dfb5efc
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/CallOutbox.cs
+@@ -0,0 +1,314 @@
++using System.Globalization;
++using System.Runtime.ExceptionServices;
++using System.Text.Json;
++using System.Text.Json.Serialization;
++using Sefirah.Data.Models;
++using Sefirah.Utils;
++
++namespace Sefirah.Services.Integrations;
++
++public enum OutboxState { Pending, InFlight, Done, Failed, Unknown }
++
++/// <summary>
++/// Result reported by a sink. <see cref="Unknown"/> means the remote side may or may not have committed
++/// (timeout, crash, 5xx after write); <see cref="NotFound"/> is only meaningful from reconciliation and
++/// means the remote side definitely has no record, so a new send is safe.
++/// </summary>
++public enum SinkOutcome { Delivered, Rejected, Unknown, NotFound }
++
++/// <summary><see cref="Expired"/>: a new key for a call that started before the cutoff of an earlier purge. It may have been delivered and purged, so it is not queued again.</summary>
++public enum EnqueueResult { Added, Unchanged, VersionBumped, Expired }
++
++/// <summary>Destination for call events (e.g. a CRM adapter). Implementations must be idempotent on <see cref="CallEvent.DurableKey"/>.</summary>
++public interface ICallEventSink
++{
++    Task<SinkOutcome> SendAsync(CallEvent callEvent, CancellationToken cancellationToken);
++
++    /// <summary>Looks up whether an earlier, uncertain send was committed. Must never create a record.</summary>
++    Task<SinkOutcome> ReconcileAsync(CallEvent callEvent, CancellationToken cancellationToken);
++}
++
++/// <param name="SentVersion">Highest <see cref="CallEvent.EventVersion"/> handed to the sink (set when the entry goes InFlight); 0 = never sent by this outbox.</param>
++public sealed record OutboxEntry(CallEvent Event, OutboxState State, DateTimeOffset UpdatedUtc, int Attempts, string? LastError, int SentVersion = 0);
++
++/// <summary>
++/// Durable JSON-file outbox for call events (F09). One entry per <see cref="CallEvent.DurableKey"/>; every state change is
++/// written atomically (temp file + replace) before the next step. An entry found InFlight after a restart becomes
++/// Unknown and is only ever reconciled, never blindly re-sent. A corrupted file is kept as a <c>.bad</c> copy and from then on
++/// every new entry starts Unknown, so it is reconciled before any send. A file that cannot be read (locked, no access) is
++/// never overwritten: <see cref="LoadError"/> is set and every operation retries the load first.
++/// </summary>
++public sealed class CallOutbox
++{
++    private static readonly JsonSerializerOptions JsonOptions = new()
++    {
++        WriteIndented = true,
++        Converters = { new JsonStringEnumConverter() }
++    };
++
++    private readonly string filePath;
++    private readonly TimeProvider time;
++    private readonly SemaphoreSlim gate = new(1, 1);
++    private readonly Dictionary<string, OutboxEntry> entries = new(StringComparer.Ordinal);
++    private volatile IReadOnlyList<OutboxEntry> published = [];
++
++    public CallOutbox(string filePath, TimeProvider? timeProvider = null)
++    {
++        this.filePath = filePath;
++        time = timeProvider ?? TimeProvider.System;
++        try
++        {
++            Load();
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++        {
++            LoadError = ex.GetType().Name;
++        }
++    }
++
++    /// <summary>Exception type name when the outbox file could not be read at startup (e.g. locked); null once loaded.</summary>
++    public string? LoadError { get; private set; }
++
++    private DateTimeOffset? purgedBeforeUtc;
++    private bool reconcileNewEntries;
++
++    /// <summary>Path of the preserved copy when the outbox file could not be read at startup; otherwise null.</summary>
++    public string? CorruptBackupPath { get; private set; }
++
++    public IReadOnlyList<OutboxEntry> Snapshot() => published;
++
++    public async Task<EnqueueResult> EnqueueAsync(CallEvent callEvent)
++    {
++        await gate.WaitAsync().ConfigureAwait(false);
++        try
++        {
++            EnsureLoaded();
++            var now = time.GetUtcNow();
++            if (!entries.TryGetValue(callEvent.DurableKey, out var existing))
++            {
++                if (purgedBeforeUtc is { } purgedBefore && callEvent.StartUtc < purgedBefore)
++                    return EnqueueResult.Expired;
++
++                entries[callEvent.DurableKey] = reconcileNewEntries
++                    ? new OutboxEntry(callEvent with { EventVersion = 1 }, OutboxState.Unknown, now, 0, "RecoveredAfterCorruption")
++                    : new OutboxEntry(callEvent with { EventVersion = 1 }, OutboxState.Pending, now, 0, null);
++                Save();
++                return EnqueueResult.Added;
++            }
++
++            if (existing.Event.HasSameContent(callEvent))
++                return EnqueueResult.Unchanged;
++
++            // Finished entries must deliver the new version; InFlight/Unknown keep their state so reconciliation runs first.
++            var state = existing.State is OutboxState.Done or OutboxState.Failed ? OutboxState.Pending : existing.State;
++            entries[callEvent.DurableKey] = existing with
++            {
++                Event = callEvent with { EventVersion = existing.Event.EventVersion + 1 },
++                State = state,
++                UpdatedUtc = now
++            };
++            Save();
++            return EnqueueResult.VersionBumped;
++        }
++        finally
++        {
++            gate.Release();
++        }
++    }
++
++    /// <summary>
++    /// One pass: Unknown entries are reconciled, Pending entries are sent once. Failed entries are not retried
++    /// automatically. A send that throws or times out becomes Unknown (it may have been committed remotely).
++    /// </summary>
++    public async Task ProcessAsync(ICallEventSink sink, CancellationToken cancellationToken)
++    {
++        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
++        try
++        {
++            EnsureLoaded();
++            foreach (var key in entries.Keys.ToList())
++            {
++                cancellationToken.ThrowIfCancellationRequested();
++                var entry = entries[key];
++                if (entry.State == OutboxState.Unknown)
++                {
++                    var (outcome, error) = await Call(() => sink.ReconcileAsync(entry.Event, cancellationToken)).ConfigureAwait(false);
++                    // Reconciliation is by durable key, so Delivered only proves the version that was sent. A newer local
++                    // version goes back to Pending and is sent once as an idempotent update. SentVersion 0 (recovered after a
++                    // corrupted file, never sent by this outbox): the remote record exists, so it is Done; later changes still bump.
++                    var stale = outcome == SinkOutcome.Delivered && entry.SentVersion > 0 && entry.SentVersion < entry.Event.EventVersion;
++                    var state = outcome switch
++                    {
++                        SinkOutcome.Delivered => stale ? OutboxState.Pending : OutboxState.Done,
++                        SinkOutcome.NotFound => OutboxState.Pending,
++                        SinkOutcome.Rejected => OutboxState.Failed,
++                        _ => OutboxState.Unknown
++                    };
++                    entries[key] = entry with { State = state, UpdatedUtc = time.GetUtcNow(), LastError = stale ? "NewerVersionPending" : error };
++                    Save();
++                }
++                else if (entry.State == OutboxState.Pending)
++                {
++                    var inFlight = entry with { State = OutboxState.InFlight, Attempts = entry.Attempts + 1, UpdatedUtc = time.GetUtcNow(), SentVersion = entry.Event.EventVersion };
++                    entries[key] = inFlight;
++                    Save();
++
++                    var (outcome, error) = await Call(() => sink.SendAsync(entry.Event, cancellationToken)).ConfigureAwait(false);
++                    var state = outcome switch
++                    {
++                        SinkOutcome.Delivered => OutboxState.Done,
++                        SinkOutcome.Rejected => OutboxState.Failed,
++                        _ => OutboxState.Unknown
++                    };
++                    entries[key] = inFlight with { State = state, UpdatedUtc = time.GetUtcNow(), LastError = error };
++                    Save();
++                }
++            }
++        }
++        finally
++        {
++            gate.Release();
++        }
++    }
++
++    /// <summary>
++    /// Removes Done entries whose call started and which were last updated before now - <paramref name="retentionDays"/>,
++    /// and <c>.bad</c> copies older than that. The cutoff is remembered, so a purged call that is imported again returns
++    /// <see cref="EnqueueResult.Expired"/> instead of being sent again. 0 or an unsupported value (see
++    /// <see cref="ExportRetention.Normalize"/>) keeps everything.
++    /// </summary>
++    public async Task<int> PurgeDoneAsync(int retentionDays)
++    {
++        retentionDays = ExportRetention.Normalize(retentionDays);
++        if (retentionDays <= 0)
++            return 0;
++
++        await gate.WaitAsync().ConfigureAwait(false);
++        try
++        {
++            EnsureLoaded();
++            var cutoff = time.GetUtcNow().AddDays(-retentionDays);
++            if (purgedBeforeUtc is null || cutoff > purgedBeforeUtc)
++                purgedBeforeUtc = cutoff;
++            var expired = entries
++                .Where(e => e.Value.State == OutboxState.Done && e.Value.UpdatedUtc < cutoff && e.Value.Event.StartUtc < cutoff)
++                .Select(e => e.Key)
++                .ToList();
++            foreach (var key in expired)
++                entries.Remove(key);
++            if (expired.Count > 0)
++                Save();
++            PurgeBadCopies(cutoff);
++            return expired.Count;
++        }
++        finally
++        {
++            gate.Release();
++        }
++    }
++
++    private static async Task<(SinkOutcome Outcome, string? Error)> Call(Func<Task<SinkOutcome>> action)
++    {
++        try
++        {
++            var outcome = await action().ConfigureAwait(false);
++            return (outcome, outcome == SinkOutcome.Delivered ? null : outcome.ToString());
++        }
++        catch (Exception ex)
++        {
++            // Type name only: messages from remote APIs may echo personal data.
++            return (SinkOutcome.Unknown, ex.GetType().Name);
++        }
++    }
++
++    private void EnsureLoaded()
++    {
++        if (LoadError is null)
++            return;
++        Load(); // throws again while the file is still unreadable; nothing is written in that case
++        LoadError = null;
++    }
++
++    private void PurgeBadCopies(DateTimeOffset cutoff)
++    {
++        var folder = Path.GetDirectoryName(Path.GetFullPath(filePath))!;
++        if (!Directory.Exists(folder))
++            return;
++
++        var prefix = Path.GetFileName(filePath) + ".";
++        Exception? firstError = null;
++        foreach (var bad in Directory.EnumerateFiles(folder, prefix + "*.bad"))
++        {
++            var stamp = Path.GetFileName(bad)[prefix.Length..^".bad".Length];
++            if (!DateTimeOffset.TryParseExact(stamp, "yyyyMMddHHmmss", CultureInfo.InvariantCulture,
++                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var created) || created >= cutoff)
++                continue;
++            try
++            {
++                File.Delete(bad);
++            }
++            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++            {
++                firstError ??= ex;
++            }
++        }
++        if (firstError is not null)
++            ExceptionDispatchInfo.Throw(firstError);
++    }
++
++    private void Load()
++    {
++        entries.Clear();
++        if (!File.Exists(filePath))
++            return;
++
++        OutboxFile? file;
++        try
++        {
++            file = JsonSerializer.Deserialize<OutboxFile>(File.ReadAllText(filePath), JsonOptions);
++            if (file?.Entries is null || file.Entries.Any(e => e?.Event?.DeviceId is null))
++                throw new JsonException("Outbox file has no valid entries.");
++        }
++        catch (Exception ex) when (ex is JsonException or NotSupportedException)
++        {
++            var backup = $"{filePath}.{time.GetUtcNow().ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)}.bad";
++            File.Copy(filePath, backup, overwrite: true); // if this throws, the corrupt file stays untouched and the load is retried later
++            CorruptBackupPath = backup;
++            reconcileNewEntries = true;
++            return;
++        }
++
++        var loaded = file.Entries;
++        purgedBeforeUtc = file.PurgedBeforeUtc;
++        reconcileNewEntries = file.ReconcileNewEntries;
++        var recovered = false;
++        foreach (var entry in loaded)
++        {
++            if (entry.State == OutboxState.InFlight)
++            {
++                entries[entry.Event.DurableKey] = entry with { State = OutboxState.Unknown, LastError = "InterruptedInFlight" };
++                recovered = true;
++            }
++            else
++            {
++                entries[entry.Event.DurableKey] = entry;
++            }
++        }
++
++        if (recovered)
++            Save();
++        else
++            published = entries.Values.ToList();
++    }
++
++    private void Save()
++    {
++        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
++        var temp = filePath + ".tmp";
++        File.WriteAllText(temp, JsonSerializer.Serialize(new OutboxFile(1, entries.Values.ToList(), purgedBeforeUtc, reconcileNewEntries), JsonOptions));
++        File.Move(temp, filePath, overwrite: true);
++        published = entries.Values.ToList();
++    }
++
++    private sealed record OutboxFile(int Version, List<OutboxEntry> Entries, DateTimeOffset? PurgedBeforeUtc = null, bool ReconcileNewEntries = false);
++}
+diff --git a/src/Sefirah/Services/Settings/GeneralSettingsService.cs b/src/Sefirah/Services/Settings/GeneralSettingsService.cs
+index 7213c95..f6999e3 100644
+--- a/src/Sefirah/Services/Settings/GeneralSettingsService.cs
++++ b/src/Sefirah/Services/Settings/GeneralSettingsService.cs
+@@ -52,6 +52,13 @@ internal sealed partial class GeneralSettingsService : BaseObservableJsonSetting
+         set => Set(value);
+     }
+ 
++    public int CallLogRetentionDays
++    {
++        // A hand-edited value outside 0/30/90/365 is treated as 0 = keep.
++        get => Sefirah.Utils.ExportRetention.Normalize(Get(0));
++        set => Set(value);
++    }
++
+     public Theme Theme
+     {
+         get => Get(Theme.Default);
+diff --git a/src/Sefirah/Utils/CallLogExporter.cs b/src/Sefirah/Utils/CallLogExporter.cs
+index c1c8c6e..4a14d63 100644
+--- a/src/Sefirah/Utils/CallLogExporter.cs
++++ b/src/Sefirah/Utils/CallLogExporter.cs
+@@ -16,13 +16,16 @@ public static class CallLogExporter
+ 
+     private static readonly SemaphoreSlim Gate = new(1, 1);
+ 
+-    public static async Task ExportAsync(string deviceName, IReadOnlyList<CallLog> logs)
++    /// <param name="retentionDays">Calls older than this many days are left out of the export; 0 keeps all.</param>
++    public static async Task ExportAsync(string deviceName, IReadOnlyList<CallLog> logs, int retentionDays = 0)
+     {
+         await Gate.WaitAsync().ConfigureAwait(false);
+         try
+         {
+             Directory.CreateDirectory(ExportFolder);
++            var now = DateTimeOffset.UtcNow;
+             var rows = logs
++                .Where(l => !ExportRetention.IsExpired(DateTimeOffset.FromUnixTimeMilliseconds(l.TimestampMillis), retentionDays, now))
+                 .OrderByDescending(l => l.TimestampMillis)
+                 .Select(l => new CallLogExportRow(
+                     l.CallLogId,
+@@ -81,7 +84,7 @@ public static class CallLogExporter
+               .Append(r.Connected ? "true" : "false").Append(',')
+               .Append(r.DurationSeconds).Append(',')
+               .Append(Csv(r.Number)).Append(',')
+-              .Append(Csv(r.ContactName)).AppendLine();
++              .Append(CsvSafety.Cell(r.ContactName)).AppendLine();
+         }
+         return sb.ToString();
+     }
+diff --git a/src/Sefirah/Utils/CsvSafety.cs b/src/Sefirah/Utils/CsvSafety.cs
+new file mode 100644
+index 0000000..3f9d6c1
+--- /dev/null
++++ b/src/Sefirah/Utils/CsvSafety.cs
+@@ -0,0 +1,17 @@
++namespace Sefirah.Utils;
++
++/// <summary>CSV cell encoding for untrusted text (contact names come from the phone and can be set by anyone).</summary>
++public static class CsvSafety
++{
++    /// <summary>
++    /// Neutralises spreadsheet formula injection (cells starting with = + - @ tab or CR get a leading apostrophe),
++    /// then applies RFC 4180 quoting.
++    /// </summary>
++    public static string Cell(string? value)
++    {
++        value ??= string.Empty;
++        if (value.Length > 0 && value[0] is '=' or '+' or '-' or '@' or '\t' or '\r')
++            value = "'" + value;
++        return value.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? $"\"{value.Replace("\"", "\"\"")}\"" : value;
++    }
++}
+diff --git a/src/Sefirah/Utils/ExportRetention.cs b/src/Sefirah/Utils/ExportRetention.cs
+new file mode 100644
+index 0000000..996c0d0
+--- /dev/null
++++ b/src/Sefirah/Utils/ExportRetention.cs
+@@ -0,0 +1,61 @@
++using System.Runtime.ExceptionServices;
++
++namespace Sefirah.Utils;
++
++/// <summary>
++/// Retention for the call-history export (F15). 0 days = keep (the behaviour before this setting existed).
++/// Only the export's own files are ever deleted; the app database and phone history are never touched.
++/// </summary>
++public static class ExportRetention
++{
++    public static readonly string[] ExportFileNames =
++        ["call-log.json", "call-log.csv", "call-log.json.tmp", "call-log.csv.tmp"];
++
++    /// <summary>The retention values offered in Settings. 0 = keep.</summary>
++    public static readonly int[] SupportedDays = [0, 30, 90, 365];
++
++    /// <summary>Maps any value outside <see cref="SupportedDays"/> (e.g. a hand-edited settings file) to 0 = keep.</summary>
++    public static int Normalize(int retentionDays) => Array.IndexOf(SupportedDays, retentionDays) >= 0 ? retentionDays : 0;
++
++    /// <summary>True when <paramref name="timestamp"/> is strictly older than now - retentionDays.</summary>
++    public static bool IsExpired(DateTimeOffset timestamp, int retentionDays, DateTimeOffset now)
++    {
++        retentionDays = Normalize(retentionDays);
++        return retentionDays > 0 && timestamp < now.AddDays(-retentionDays);
++    }
++
++    /// <summary>
++    /// With a retention limit set: when the export is off, deletes all export files in <paramref name="folder"/> (they are only
++    /// stale data then); when it is on, deletes those last written before the cutoff. Tries every file; the first IO or access
++    /// error is rethrown after the others were handled. Returns how many were deleted.
++    /// </summary>
++    public static int PurgeExportFiles(string folder, int retentionDays, DateTimeOffset now, bool exportEnabled = true)
++    {
++        retentionDays = Normalize(retentionDays);
++        if (retentionDays <= 0 || !Directory.Exists(folder))
++            return 0;
++
++        var deleted = 0;
++        Exception? firstError = null;
++        foreach (var name in ExportFileNames)
++        {
++            var path = Path.Combine(folder, name);
++            if (!File.Exists(path))
++                continue;
++            if (exportEnabled && !IsExpired(new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero), retentionDays, now))
++                continue;
++            try
++            {
++                File.Delete(path);
++                deleted++;
++            }
++            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++            {
++                firstError ??= ex;
++            }
++        }
++        if (firstError is not null)
++            ExceptionDispatchInfo.Throw(firstError);
++        return deleted;
++    }
++}
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.cs b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+index 2d61881..4b56d54 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+@@ -1,4 +1,5 @@
+ using Sefirah.Services;
++using Sefirah.Services.Integrations;
+ using CommunityToolkit.WinUI;
+ using Sefirah.Data.AppDatabase.Repository;
+ using Sefirah.Data.Models;
+@@ -152,12 +153,37 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         try
+         {
+             await Task.Delay(TimeSpan.FromSeconds(2), cts.Token);
+-            if (!Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.ExportCallLog)
++            var settings = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService;
++            var retentionDays = ExportRetention.Normalize(settings.CallLogRetentionDays);
++            if (retentionDays > 0)
++            {
++                // Explicit retention only: purges export files (all of them when export is off, stale ones otherwise) and old
++                // Done outbox entries. Each step is isolated so a locked file never skips the export below.
++                var exportEnabled = settings.ExportCallLog;
++                try
++                {
++                    await Task.Run(() => ExportRetention.PurgeExportFiles(CallLogExporter.ExportFolder, retentionDays, DateTimeOffset.UtcNow, exportEnabled));
++                }
++                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++                {
++                    Logger.Warn("Call history export retention purge failed", ex);
++                }
++                try
++                {
++                    await Ioc.Default.GetRequiredService<CallOutbox>().PurgeDoneAsync(retentionDays);
++                }
++                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++                {
++                    Logger.Warn("Call outbox retention purge failed", ex);
++                }
++            }
++
++            if (!settings.ExportCallLog)
+                 return;
+ 
+             var snapshot = CallLogs.ToList();
+             var deviceName = ActiveDevice?.Name ?? string.Empty;
+-            await Task.Run(() => CallLogExporter.ExportAsync(deviceName, snapshot));
++            await Task.Run(() => CallLogExporter.ExportAsync(deviceName, snapshot, retentionDays));
+         }
+         catch (OperationCanceledException)
+         {
+diff --git a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+index ee32053..7a6634f 100644
+--- a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
++++ b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+@@ -195,6 +195,28 @@ public sealed partial class GeneralViewModel : BaseViewModel
+ 
+     public string CallLogExportFolder => CallLogExporter.ExportFolder;
+ 
++    public Dictionary<int, string> CallLogRetentionTypes { get; } = new()
++    {
++        { 0, "Keep (no purge)" },
++        { 30, "30 days" },
++        { 90, "90 days" },
++        { 365, "365 days" }
++    };
++
++    private string selectedCallLogRetention;
++    public string SelectedCallLogRetention
++    {
++        get => selectedCallLogRetention;
++        set
++        {
++            // The ComboBox can push back null or an unmatched value; ignore anything that is not one of the options.
++            if (value is null || !CallLogRetentionTypes.ContainsValue(value))
++                return;
++            if (SetProperty(ref selectedCallLogRetention, value))
++                UserSettingsService.GeneralSettingsService.CallLogRetentionDays = CallLogRetentionTypes.First(t => t.Value == value).Key;
++        }
++    }
++
+     private LocalDeviceEntity? localDevice;
+ 
+     private string _localDeviceName = string.Empty;
+@@ -303,6 +325,7 @@ public sealed partial class GeneralViewModel : BaseViewModel
+         selectedBackdropMaterial = BackdropMaterialTypes[BackdropMaterial];
+         selectedStartupType = StartupTypes[StartupOption];
+         selectedStartScreen = StartScreenTypes[UserSettingsService.GeneralSettingsService.StartScreen];
++        selectedCallLogRetention = CallLogRetentionTypes[ExportRetention.Normalize(UserSettingsService.GeneralSettingsService.CallLogRetentionDays)];
+         selectedStorageMountPreference = StorageMountPreferenceTypes[StorageMountPreference];
+         selectedAppLanguageIndex = AppLanguageHelper.SupportedLanguages.IndexOf(AppLanguageHelper.PreferredLanguage);
+         // Load initial local device name
+diff --git a/src/Sefirah/Views/Settings/GeneralPage.xaml b/src/Sefirah/Views/Settings/GeneralPage.xaml
+index ec0bbb3..9a511aa 100644
+--- a/src/Sefirah/Views/Settings/GeneralPage.xaml
++++ b/src/Sefirah/Views/Settings/GeneralPage.xaml
+@@ -114,6 +114,17 @@
+                     </StackPanel>
+                 </wuc:SettingsCard>
+ 
++                <!--  Call history export retention -->
++                <wuc:SettingsCard Description="Applied at the next call history update. Older calls are left out of each new export; export files are deleted when the export is off or not rewritten within the limit; finished outbox entries are removed. The app's call history is not touched." Header="Call history export retention">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE74D;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <ComboBox
++                        MinWidth="140"
++                        ItemsSource="{x:Bind ViewModel.CallLogRetentionTypes.Values}"
++                        SelectedItem="{x:Bind ViewModel.SelectedCallLogRetention, Mode=TwoWay}" />
++                </wuc:SettingsCard>
++
+                 <!--  Backdrop material -->
+                 <wuc:SettingsCard Header="{helpers:ResourceString Name=BackdropMaterial}">
+                     <wuc:SettingsCard.HeaderIcon>

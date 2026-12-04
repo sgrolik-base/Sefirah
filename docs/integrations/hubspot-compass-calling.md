@@ -20,7 +20,7 @@ Přenáší číslo + kontext přes existující protokolovou aktivaci `sefirah:
 **Výchozí stav: vypnuto.** Dokud uživatel nezapne Nastavení → General → **Volání z CRM (sefirah:dial)**, každý `sefirah:dial` odkaz se odmítne s viditelnou hláškou v dialeru a nic se nevytáčí ani nepředvyplní. Po zapnutí se okamžité vytočení řídí stávající volbou *Dial phone links immediately*.
 
 ```
-sefirah:dial?v=1&id=<requestId>&n=<číslo>&src=<hubspot|compass|tel|other>&ts=<unix s>&exp=<unix s>
+sefirah:dial?v=1&id=<requestId>&n=<číslo>&src=<hubspot|compass|tel|other|apollo|lusha>&ts=<unix s>&exp=<unix s>
             [&portal=<číslo>&type=<typ>&oid=<číslo>][&name=<jméno>][&ret=<https URL>]
 ```
 
@@ -51,10 +51,10 @@ Pravidla (vynucuje `src/Sefirah/Utils/DialRequestParser.cs`):
 Načtení bez instalace z obchodu (jen pokud to firemní politika/MDM dovolí — neověřeno):
 
 1. `chrome://extensions` → zapnout *Režim pro vývojáře* → *Načíst rozbalené* → vybrat složku `extension/`.
-2. Na stránce záznamu v HubSpotu nebo Compassu se vedle každého `a[href^="tel:"]` objeví tlačítko **Volat přes Sefirah**.
+2. Na stránce záznamu v HubSpotu se vedle každého `a[href^="tel:"]` objeví tlačítko **Volat přes Sefirah**. V Compassu od verze 0.2.1 ne: tam se volá přímo přes `tel:` odkaz a druhé tlačítko by bylo duplicitní (viz [compass-direct.md](compass-direct.md)).
 3. Klik → background worker ověří, že zpráva přišla z povolené CRM záložky, sestaví `sefirah:dial` URI (platnost 120 s, náhodné `id`) a předá ho Windows; Chrome se zeptá na otevření Sefirah.
 
-Oprávnění: žádná `permissions`; `host_permissions` a content scripts jen pro tři výše uvedené HTTPS hosty. Rozšíření nečte jména, poznámky ani jiná data záznamu – jen `tel:` href a URL stránky (identita z cesty `/contacts/<portal>/record/<typ>/<id>`; Compass `/clients/<id>`). Žádné síťové požadavky ani tokeny.
+Oprávnění: `permissions` jen `storage` a `scripting`, a to výhradně pro F14 (uložení přepínače Lusha/Apollo a registrace jeho content scriptů za běhu); `host_permissions` a statické content scripts jen pro dva HubSpot HTTPS hosty (Compass od 0.2.1 vyřazen). Na HubSpotu rozšíření nečte jména, poznámky ani jiná data záznamu – jen `tel:` href a URL stránky (identita z cesty `/contacts/<portal>/record/<typ>/<id>`; Compass `/clients/<id>` zůstává jen v knihovně `dialrequest.js` a adaptéru, staticky se nespouští). Jméno, pozici a firmu čte jen na Apollo/Lusha a jen při zapnutém F14 (viz [lusha-apollo-context.md](lusha-apollo-context.md)). Žádné síťové požadavky ani tokeny.
 
 Tlačítko reaguje jen na skutečný klik uživatele (`event.isTrusted`) a po kliknutí je 5 s neaktivní, takže dvojklik nevytvoří dva požadavky.
 
@@ -68,6 +68,6 @@ Testy: `cd extension; npm test`, nebo z kořene repa `node --test "extension/tes
 - registrace `sefirah:` a `tel:` v nainstalovaném balíčku, cold/warm/tray aktivace, skutečný hovor a audio;
 - povolení rozšíření v MDM/Chrome Enterprise.
 
-## 6. F14 – Lusha / Apollo (pouze návrh, neimplementováno)
+## 6. F14 – Lusha / Apollo
 
-Lusha a Apollo zobrazují kontakty ve vlastních panelech/iframech jiného původu. Obsah cross-origin iframu content script stránky HubSpotu nepřečte a rozšíření pro ně nemá oprávnění; placený lookup ani jejich API se nevolá. Návrh: zdroj `lusha`/`apollo` by šel přidat jen pro čísla viditelná přímo na otevřené stránce; nedostupný iframe se má zobrazit jako „zdroj nedostupný“, ne domýšlet. Do DialRequest v1 zatím **nejsou** přidány – parser je odmítne jako neznámý zdroj.
+Implementováno na větvi `feat/lusha-apollo-context`, ve výchozím stavu vypnuto: viz [lusha-apollo-context.md](lusha-apollo-context.md). Parser přijímá `src=apollo|lusha` jen s číslem a jménem (bez CRM identity a `ret`).

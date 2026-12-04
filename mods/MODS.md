@@ -62,38 +62,65 @@ Mody se nasazují v pořadí commitů. Pozdější mody stavějí na dřívějš
 
 ### 0007 – Bezpečné externí vytáčení a stav požadavku
 - **Co:** striktní validace telefonních cílů, viditelný stav a zrušení čekání na zařízení; výsledek rozlišuje předání transportu od chyby. Existující volba okamžitého vytáčení zůstává zachována.
-- **Soubory a hranice testů:** viz `docs/task2/README.md`. Záložní patch se vytvoří až po merge standardním postupem; na této větvi není regenerován.
+- **Soubory a hranice testů:** viz `docs/task2/README.md`. Záložní patch: `0007-feat-validate-external-dialing-…`.
 - **Test bez telefonu:** spusť kontroly v `tests/Sefirah.LogicChecks`; nevytáčej skutečné číslo bez samostatného povolení.
 ## Připravené, zatím neimplementované
 
-- **Auto-ukládání volaných lidí do Google Contacts** (HubSpot / Lusha / Apollo přes nové Chrome rozšíření, skupina „base.com klienti“). Specifikace: `Claude Done Work\Automatizace a Nastroje\2026-11-10 Sefirah Dialer Paste\SPEC-Sefirah-auto-contacts.md`. Uložení po potvrzení je implementováno jako mod 0012 níže; kontext z vytáčení (F08) se předává, pokud odkaz nese jméno (rozšíření ho záměrně neposílá), viz `docs/integrations/README.md`.
+- **Auto-ukládání volaných lidí do Google Contacts** (HubSpot / Lusha / Apollo přes nové Chrome rozšíření, skupina „base.com klienti“). Specifikace: `Claude Done Work\Automatizace a Nastroje\2026-11-10 Sefirah Dialer Paste\SPEC-Sefirah-auto-contacts.md`. Uložení po potvrzení je implementováno jako mod 0010 níže; kontext z vytáčení (F08) se předává, pokud odkaz nese jméno (rozšíření ho záměrně neposílá), viz `docs/integrations/README.md`.
 
 ## Build a instalace (co dělá Build-Install.cmd)
 
 - .NET 10 SDK per-user v `%LOCALAPPDATA%\Microsoft\dotnet` (bez admina).
 - `mrmsupport.dll` z NuGet balíčku `microsoft.windows.sdk.buildtools` (Windows SDK není potřeba).
 - Výstup se kopíruje do `C:\Users\s.grolik\Apps\Sefirah` a registruje přes `Add-AppxPackage -Register` (Developer Mode musí být zapnutý). Identita zůstává `shrimqy.Seki-PhoneLink`, takže párování a data zůstanou. Windows nepřeinstaluje stejnou verzi, proto skript zvedá poslední číslo verze v kopii manifestu.
+- Jen build bez instalace (nic nezavře, nekopíruje ani neregistruje): `.\mods\build-install.ps1 -BuildOnly`.
 - Návrat na oficiální verzi: `Get-AppxPackage shrimqy.Seki-PhoneLink | Remove-AppxPackage`, pak Sefirah z Microsoft Store (párování se ztratí).
 
-Poznámka k Task 2 (logický mod 0007): implementace a review opravy tvoří více navazujících commitů. Updater je přehraje v pořadí historie; po merge exportujte celou sérii, ne pouze první feature commit. Čísla nových patch souborů stanoví export podle skutečného počtu commitů.
+Poznámka k Task 2 (logický mod 0007): implementace a review opravy tvoří více navazujících commitů. Updater je přehraje v pořadí historie. Záložní patche jsou po jednom na mod (feature větev = jeden patch); číslo patche = číslo modu níže.
+
+### Export z větve s merge commity
+`git format-patch` merge commity vynechá, takže větev, kde se slučovaly feature větve, které obě měnily `src` (např. `feat/sales-integrations-2`), nejde exportovat přímo. `export-mods.ps1` to pozná a zastaví se. Postup (historie větve se nepřepisuje):
+1. Dočasná lineární větev: pro každý first-parent krok od `master` vytvoř commit se stejným stromem, `git commit-tree <krok>^{tree} -p <předchozí> -m "<mod>"`, poslední `git branch export/mods-<datum> <sha>`. Ověř `git diff --stat export/mods-<datum> <větev>` = prázdné.
+2. `.\mods\export-mods.ps1 -Ref export/mods-<datum>`. Řádek `Subject: [PATCH n/m]` se u starých patchů změní jen počtem; obsah je stejný, staré patche vrať, ať zůstanou byte-identické.
+3. Ověření: dočasný worktree na `mods/BASE`, `git am --keep-cr mods/patches/*.patch`, pak `git diff --stat <přehráno> <větev> -- src` musí být prázdné.
+4. Dočasnou větev smaž (`git branch -D export/mods-<datum>`) a dočasný worktree odeber (`git worktree remove <cesta>`).
+
+Takto vznikly patche 0007–0015 z `feat/sales-integrations-2` (892ff6f, 4. 12. 2026): přehrání na `mods/BASE` dává strom `src` shodný s větví (`7864456`). Patch 0015 byl týž den obnoven po opravách finálního review (lineární commit se stromem větve nad 0014, ostatní patche byte-identické); přehrání 0001–0015 na `mods/BASE` dává strom `src` `570c3d7`, shodný s větví.
+
+Dočasné větve `export/mods-20261203` a `wip/patches-20261203` zůstaly (mazání větví agentem blokuje hook); smazat ručně: `git branch -D export/mods-20261203 wip/patches-20261203`.
 
 ### 0008 – Ochrana konceptů, fronta aktivací a obnova linky (Task 3)
 - Co: nový SMS odkaz vyžádá rozhodnutí před nahrazením textu/příloh; aktivace se neztrácejí v singleton slotu. Nebezpečné nebo neotevřené požadavky jsou viditelně odmítnuty.
 - Telefonní linka: omezená obnova PhoneLineWatcher, ochrana proti starým callbackům; žádné automatické opakování vytáčení. PLT watcher a skutečné audio jsou samostatné omezení.
 - Testy a přejímka: docs/task3/README.md, tests/Sefirah.LogicChecks a tests/Sefirah.WatcherChecks. Nový kód není součástí dříve instalované verze3.2.0.7.
 
-### 0009 – Outbox hovorů, retence exportu, CSV ochrana a CI (Task 5 PR A)
-- Co: trvalá identita hovoru deviceId:callLogId + verze, JSON outbox se stavy Pending/InFlight/Done/Failed/Unknown (zatím bez sinku, nic se neodesílá). Nastavení → General → **Call history export retention** (výchozí Keep = dosavadní chování). Jména kontaktů v CSV jsou chráněná proti formula injection. GitHub Actions checks.yml spouští kontroly.
-- Podrobnosti: docs/integrations/call-outbox.md.
-
-### 0010 – Potvrzený zápis výsledku hovoru do HubSpotu a text pro Compass (Task 5 PR B, F10/F11)
-- Co: u vybraného hovoru tlačítko **Zapsat výsledek hovoru** otevře návrh (záznam, směr, délka, technický stav, výsledek zvolený člověkem, poznámka). Do HubSpotu (CRM Calls API v3 + asociace) se zapíše až po potvrzení; vypnuto, dokud uživatel v Nastavení → General neuloží Portal ID a token. **Kopírovat pro Compass** jen zkopíruje text a otevře Compass. HubSpot Calling Extensions SDK (F13) není implementováno.
-- Podrobnosti: docs/integrations/hubspot-call-writeback.md.
-
-### 0011 – Volání z HubSpotu a Compassu přes sefirah:dial (Task 4, F06–F08)
+### 0009 – Volání z HubSpotu a Compassu přes sefirah:dial (Task 4, F06–F08)
 - Co: odkaz `sefirah:dial` (DialRequest v1 s ID, expirací a kontextem kontaktu) předvyplní dialer a ukáže kontext jako neověřený; opakovaný požadavek se stejným ID nic nezmění ani znovu nevytočí. Nastavení → General → **Volání z CRM (sefirah:dial)** (výchozí vypnuto). Chrome rozšíření MV3 v `extension/`.
 - Podrobnosti: docs/integrations/hubspot-compass-calling.md.
 
-### 0012 – Uložení klienta do Google Contacts (Task 4, F12)
-- Co: návrh kontaktu a uložení až po potvrzení, undo jen vlastního kontaktu, nejistý výsledek se dohledá místo nového POST. Nastavení → General → **Ukládat klienty do Google Contacts** + **Google účet (OAuth)** (výchozí vypnuto). Tlačítko se ukáže po vytočení přes odkaz z 0011, který nese jméno a CRM zdroj (z rozšíření zatím ne, to jméno neposílá).
+### 0010 – Uložení klienta do Google Contacts (Task 4, F12)
+- Co: návrh kontaktu a uložení až po potvrzení, undo jen vlastního kontaktu, nejistý výsledek se dohledá místo nového POST. Nastavení → General → **Ukládat klienty do Google Contacts** + **Google účet (OAuth)** (výchozí vypnuto). Tlačítko se ukáže po vytočení přes odkaz z 0009, který nese jméno a CRM zdroj (z rozšíření zatím ne, to jméno neposílá).
 - Podrobnosti: docs/integrations/google-contacts.md; rozcestník integrací: docs/integrations/README.md.
+
+### 0011 – Outbox hovorů, retence exportu, CSV ochrana a CI (Task 5 PR A)
+- Co: trvalá identita hovoru deviceId:callLogId + verze, JSON outbox se stavy Pending/InFlight/Done/Failed/Unknown (zatím bez sinku, nic se neodesílá). Nastavení → General → **Call history export retention** (výchozí Keep = dosavadní chování). Jména kontaktů v CSV jsou chráněná proti formula injection. GitHub Actions checks.yml spouští kontroly.
+- Podrobnosti: docs/integrations/call-outbox.md.
+
+### 0012 – Potvrzený zápis výsledku hovoru do HubSpotu a text pro Compass (Task 5 PR B, F10/F11)
+- Co: u vybraného hovoru tlačítko **Zapsat výsledek hovoru** otevře návrh (záznam, směr, délka, technický stav, výsledek zvolený člověkem, poznámka). Do HubSpotu (CRM Calls API v3 + asociace) se zapíše až po potvrzení; vypnuto, dokud uživatel v Nastavení → General neuloží Portal ID a token. **Kopírovat pro Compass** jen zkopíruje text a otevře Compass.
+- Podrobnosti: docs/integrations/hubspot-call-writeback.md.
+
+### 0013 – Propojení kontextu z vytáčení se zápisem a kontakty, review opravy (Task 5)
+- Co: kontext z `sefirah:dial` (0009) se předá návrhu Google kontaktu (0010) a zápisu do HubSpotu (0012); záznam z odkazu se nabídne až po read-only ověření v nastaveném portálu („z odkazu (neověřeno)“). Poškozený `google-contacts-ledger.json` se zachová (`.bad`) a nic se nevytvoří ani nevrátí. Retence outboxu maže i Failed. CI spouští i testy rozšíření.
+- Soubory: `Services/Integrations/DialContextAdapter.cs` a `GoogleContacts/JsonContactLedgerFile.cs` (nové), `HubSpot/HubSpotContactLookup.cs`, `Dialogs/CallWriteDialog.cs`, `ViewModels/CallsPageViewModel*.cs`, `Services/ContactContextStore.cs`.
+
+### 0014 – Apollo/Lusha jako zdroj kontextu stránky v DialRequest v1 (F14)
+- Co: požadavky ze stránek Apollo/Lusha nesou jen číslo a jméno ze stránky; parser u nich odmítne CRM identitu i návratovou URL, dialer je označí „Apollo/Lusha (stránka)“ pod „Podle odkazu (neověřeno)“ a nemapují se do návrhu Google kontaktu. Stále za vypínačem **Volání z CRM** (výchozí vypnuto); rozšíření nedělá žádná placená dohledání (Lusha/Apollo kredity).
+- Podrobnosti: docs/integrations/lusha-apollo-context.md.
+
+### 0015 – Zápis výsledku hovoru přímo do Compassu (Compass MCP)
+- Co: když je zapnuto Nastavení → General → **Compass – zápis výsledku hovoru (přímo)** (výchozí vypnuto), nahradí **Zapsat do Compassu…** tlačítko Kopírovat pro Compass z 0012 (rozhoduje jen tento přepínač; bez připojeného účtu přes **Compass účet (OAuth, neověřeno) → Připojit**, OAuth PKCE, loopback `127.0.0.1`, nabídne další dialog jen **Kopírovat text** a Compass neotevře). Klienta vybere vždy člověk (read-only `search_clients`; klient z odkazu `sefirah:dial` se jen nabídne jako neověřená volba, nikdy předvybraný), výsledek z číselníku Compassu se nikdy nepředvyplňuje; `log_client_contact` se zavolá až po potvrzení, s idempotentním klíčem bez telefonního čísla a vlastním outboxem. Zahrnuje review opravy (pravdivý text při opakování, nové potvrzení v dialogu, kontrola `iss`, chyby RPC).
+- Soubory: `Services/Integrations/Compass/*` (nové), `Dialogs/CompassCallDialog.cs` (nový), `Services/Settings/GeneralSettingsService.Compass.cs`, `ViewModels/Settings/GeneralViewModel.Compass.cs`, `Views/Settings/GeneralPage.xaml`, `Dialogs/CallWriteDialog.cs`, `DialContextAdapter.cs`, `AppLifecycleHelper.cs`.
+- Stav: ověřeno jen proti falešné HTTP vrstvě (`tests/Sefirah.LogicChecks/CompassWritebackChecks.cs`); proti skutečnému Compassu se nikdo nepřihlásil ani nic nezapsal. Podrobnosti: docs/integrations/compass-direct.md.
+
+Bez patche (mění jen `extension/` a `docs/`, ne `src`): **HubSpot embedded calling (F13)**, widget s Calling Extensions SDK, viz docs/integrations/hubspot-embedded-calling.md. Rozšíření od verze 0.2.1 nepřidává na Compassu tlačítko Volat přes Sefirah (volá se přes `tel:` odkazy z Telephone Number Detection), viz docs/integrations/compass-direct.md.

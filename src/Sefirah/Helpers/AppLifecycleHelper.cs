@@ -161,6 +161,24 @@ public static class AppLifecycleHelper
                 .AddSingleton(sp => new HubSpotCallSink(sp.GetRequiredService<IHubSpotHttp>(), sp.GetRequiredService<IHubSpotCredentialStore>(), sp.GetRequiredService<CallWriteStore>()))
                 .AddSingleton(sp => new HubSpotContactLookup(sp.GetRequiredService<IHubSpotHttp>(), sp.GetRequiredService<IHubSpotCredentialStore>()))
                 .AddSingleton(sp => new CallWriteService(sp.GetRequiredService<CallOutbox>(), sp.GetRequiredService<CallWriteStore>(), sp.GetRequiredService<HubSpotCallSink>()))
+                // Compass write-back via MCP log_client_contact. Off by default (CompassWriteBackEnabled); nothing is searched or sent
+                // until the user turns it on, signs in and confirms a draft. Own outbox file: one call may also go to HubSpot.
+                .AddSingleton<Sefirah.Services.Integrations.Compass.ICompassSettings>(sp => (GeneralSettingsService)sp.GetRequiredService<IGeneralSettingsService>())
+                .AddSingleton<Sefirah.Services.Integrations.Compass.ICompassHttp, Sefirah.Services.Integrations.Compass.HttpClientCompassHttp>()
+                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassOAuthClient(
+                    sp.GetRequiredService<Sefirah.Services.Integrations.GoogleContacts.ISecretStore>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassHttp>(),
+                    TimeProvider.System, sp.GetRequiredService<Sefirah.Services.Integrations.GoogleContacts.IAuthorizationCodeReceiver>(),
+                    sp.GetRequiredService<Sefirah.Services.Integrations.GoogleContacts.IBrowserLauncher>()))
+                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassMcpClient(
+                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassHttp>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassOAuthClient>()))
+                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassWriteStore(Path.Combine(ApplicationData.Current.LocalFolder.Path, "Integrations", "compass-writes.json")))
+                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassCallSink(
+                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassMcpClient>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassOAuthClient>(),
+                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassSettings>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassWriteStore>()))
+                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassCallService(
+                    new CallOutbox(Path.Combine(ApplicationData.Current.LocalFolder.Path, "Integrations", "compass-outbox.json")),
+                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassWriteStore>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassCallSink>(),
+                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassMcpClient>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassSettings>()))
 
                 // ViewModels
                 .AddSingleton<MainPageViewModel>()

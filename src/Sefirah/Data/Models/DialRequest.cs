@@ -1,7 +1,10 @@
 namespace Sefirah.Data.Models;
 
-/// <summary>Where a DialRequest v1 claims to come from. A hint only: a URI never proves its origin.</summary>
-public enum DialSource { HubSpot, Compass, Tel, Other }
+/// <summary>
+/// Where a DialRequest v1 claims to come from. A hint only: a URI never proves its origin.
+/// Apollo and Lusha (F14) carry only a number and a name read from the open page: never a CRM identity or a return URL.
+/// </summary>
+public enum DialSource { HubSpot, Compass, Tel, Other, Apollo, Lusha }
 
 /// <summary>CRM record reference: HubSpot portal + object type + object id, or a Compass client id.</summary>
 public sealed record CrmIdentity(string? PortalId, string ObjectType, string ObjectId);

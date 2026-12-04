@@ -114,6 +114,23 @@
                     </StackPanel>
                 </wuc:SettingsCard>
 
+                <!--  Compass write-back (MCP log_client_contact): off by default; every write needs confirmation at the call  -->
+                <wuc:SettingsCard Description="{x:Bind ViewModel.CompassStatus, Mode=OneWay}" Header="Compass – zápis výsledku hovoru (přímo)">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE8F1;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <ToggleSwitch IsOn="{x:Bind ViewModel.CompassWriteBackEnabled, Mode=TwoWay}" />
+                </wuc:SettingsCard>
+                <wuc:SettingsCard Description="{x:Bind ViewModel.CompassMessage, Mode=OneWay}" Header="Compass účet (OAuth, neověřeno)">
+                    <wuc:SettingsCard.HeaderIcon>
+                        <FontIcon Glyph="&#xE72E;" />
+                    </wuc:SettingsCard.HeaderIcon>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Command="{x:Bind ViewModel.ConnectCompassCommand}" Content="Připojit" />
+                        <Button Command="{x:Bind ViewModel.DisconnectCompassCommand}" Content="Odpojit" />
+                    </StackPanel>
+                </wuc:SettingsCard>
+
                 <!--  Call history export retention -->
                 <wuc:SettingsCard Description="Applied at the next call history update. Older calls are left out of each new export; export files are deleted when the export is off or not rewritten within the limit; finished or rejected outbox entries are removed (writes with an uncertain result are kept until checked). The app's call history is not touched." Header="Call history export retention">
                     <wuc:SettingsCard.HeaderIcon>

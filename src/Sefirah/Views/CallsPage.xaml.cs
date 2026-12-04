@@ -380,6 +380,8 @@ public sealed partial class CallsPage : Page
         {
             var dialog = await Sefirah.Dialogs.CallWriteDialog.CreateAsync(device.Id, callLog);
             await dialog.ShowAsync();
+            if (dialog.OpenCompassRequested)
+                await Sefirah.Dialogs.CompassCallDialog.Create(device.Id, callLog).ShowAsync();
         }
         catch (Exception ex)
         {

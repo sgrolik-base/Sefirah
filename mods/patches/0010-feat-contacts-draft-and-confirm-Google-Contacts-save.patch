@@ -1,0 +1,1458 @@
+From 73497616d04d1fcc9142645c7b7684c9727c25af Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:17:00 +0100
+Subject: [PATCH 10/15] feat(contacts): draft-and-confirm Google Contacts save
+ (F12)
+
+Mod export: squash of feat/google-contacts (43a2f8c, abfd7d8) as merged in 76ac574. Off by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Sefirah/Helpers/AppLifecycleHelper.cs     |   2 +
+ .../GoogleContacts/GoogleContactsModels.cs    |  94 +++++
+ .../GoogleContactsServices.Platform.cs        | 106 +++++
+ .../GoogleContacts/GoogleOAuthClient.cs       | 199 +++++++++
+ .../GooglePeopleContactsService.cs            | 383 ++++++++++++++++++
+ .../GoogleContacts/HttpClientGoogleHttp.cs    |  31 ++
+ .../GoogleContacts/IContactsDirectory.cs      |  71 ++++
+ .../LoopbackAuthorizationReceiver.cs          |  88 ++++
+ .../GeneralSettingsService.GoogleContacts.cs  |  21 +
+ .../CallsPageViewModel.GoogleContacts.cs      | 200 +++++++++
+ src/Sefirah/ViewModels/CallsPageViewModel.cs  |   2 +
+ .../GeneralViewModel.GoogleContacts.cs        |  75 ++++
+ src/Sefirah/Views/CallsPage.xaml              |   3 +
+ src/Sefirah/Views/Settings/GeneralPage.xaml   |  29 ++
+ 14 files changed, 1304 insertions(+)
+ create mode 100644 src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsModels.cs
+ create mode 100644 src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsServices.Platform.cs
+ create mode 100644 src/Sefirah/Services/Integrations/GoogleContacts/GoogleOAuthClient.cs
+ create mode 100644 src/Sefirah/Services/Integrations/GoogleContacts/GooglePeopleContactsService.cs
+ create mode 100644 src/Sefirah/Services/Integrations/GoogleContacts/HttpClientGoogleHttp.cs
+ create mode 100644 src/Sefirah/Services/Integrations/GoogleContacts/IContactsDirectory.cs
+ create mode 100644 src/Sefirah/Services/Integrations/GoogleContacts/LoopbackAuthorizationReceiver.cs
+ create mode 100644 src/Sefirah/Services/Settings/GeneralSettingsService.GoogleContacts.cs
+ create mode 100644 src/Sefirah/ViewModels/CallsPageViewModel.GoogleContacts.cs
+ create mode 100644 src/Sefirah/ViewModels/Settings/GeneralViewModel.GoogleContacts.cs
+
+diff --git a/src/Sefirah/Helpers/AppLifecycleHelper.cs b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+index a5bc489..ec52ecb 100644
+--- a/src/Sefirah/Helpers/AppLifecycleHelper.cs
++++ b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+@@ -8,6 +8,7 @@ using Sefirah.Platforms.Desktop;
+ #endif
+ using Sefirah.Services;
+ using Sefirah.Services.Transfer;
++using Sefirah.Services.Integrations.GoogleContacts;
+ using Sefirah.Services.Settings;
+ using Sefirah.Services.Socket;
+ using Sefirah.Utils;
+@@ -139,6 +140,7 @@ public static class AppLifecycleHelper
+                 .AddSingleton<IAdbService, AdbService>()
+                 .AddSingleton<IScreenMirrorService, ScreenMirrorService>()
+                 .AddSingleton(_ => new ContactContextStore(TimeProvider.System))
++                .AddGoogleContacts()
+ 
+                 // ViewModels
+                 .AddSingleton<MainPageViewModel>()
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsModels.cs b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsModels.cs
+new file mode 100644
+index 0000000..4de4ea5
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsModels.cs
+@@ -0,0 +1,94 @@
++namespace Sefirah.Services.Integrations.GoogleContacts;
++
++/// <summary>CRM record the number came from (DialRequest v1: portal + object type + object id).</summary>
++public sealed partial record CrmIdentity(string System, string PortalId, string ObjectType, string ObjectId)
++{
++    public string Key => $"{System}:{PortalId}/{ObjectType}/{ObjectId}".ToLowerInvariant();
++}
++
++/// <summary>
++/// What is known about a dialed person. Name and company must come from the source page/CRM;
++/// a number typed by hand (source "manual") without a CRM identity is never turned into a contact.
++/// </summary>
++public sealed record ContactContext(
++    string Number,
++    string? Name,
++    string? Company,
++    string? Source,
++    CrmIdentity? Crm = null,
++    string? SourceUrl = null);
++
++/// <summary>Concrete contact that would be created. Nothing is written until the user confirms it.</summary>
++public sealed record ContactDraft(
++    string DraftId,
++    string IdentityKey,
++    string E164Number,
++    string DisplayName,
++    string? Company,
++    string GroupName,
++    string Source,
++    string? SourceUrl,
++    CrmIdentity? Crm);
++
++/// <summary>An existing Google contact whose number (and CRM identity, if known) matches.</summary>
++public sealed record ContactMatch(string ResourceName, string? DisplayName, bool CreatedByApp = false);
++
++public enum DraftStatus
++{
++    Disabled,
++    MissingContext,
++    InvalidNumber,
++    ReconnectRequired,
++    ReadyToCreate,
++    ExistingMatch,
++    MultipleMatches,
++    AlreadyCreatedByApp,
++    Uncertain,
++    RateLimited,
++    Unavailable,
++    /// <summary>Name/company/source/CRM fields contain control or bidi characters or are too long.</summary>
++    InvalidContext,
++}
++
++/// <param name="PendingKey">For <see cref="DraftStatus.Uncertain"/>: ledger key of the unresolved create, for an explicit release.</param>
++public sealed record DraftResult(DraftStatus Status, ContactDraft? Draft, IReadOnlyList<ContactMatch> Matches, string? Code = null, string? PendingKey = null)
++{
++    public static DraftResult Of(DraftStatus status, string? code = null) => new(status, null, [], code);
++}
++
++public enum SaveStatus { Disabled, Created, AlreadyCreated, ReconnectRequired, RateLimited, Uncertain, Failed }
++
++/// <param name="PendingKey">For <see cref="SaveStatus.Uncertain"/> with a Pending ledger entry: its key, for an explicit release.</param>
++public sealed record SaveResult(SaveStatus Status, string? ResourceName = null, string? Code = null, string? PendingKey = null);
++
++public enum UndoStatus { Disabled, Deleted, NotOwned, ReconnectRequired, Failed }
++
++public sealed record UndoResult(UndoStatus Status, string? Code = null);
++
++public enum ConnectStatus { NotConfigured, Connected, Cancelled, Failed }
++
++public sealed record ConnectResult(ConnectStatus Status, string? Code = null);
++
++public enum LedgerState { Pending, Created }
++
++/// <summary>
++/// Local record of a create this app attempted. Key is an unsalted SHA-256 of E.164 number + CRM key; NumberKey the
++/// same hash of the number alone (dedupe across sources). This is pseudonymization only: a phone number space is small
++/// enough to brute-force the hash, so treat the ledger file as personal data. Only resourceNames listed here may be undone.
++/// </summary>
++public sealed partial record ContactLedgerEntry(string Key, string DraftId, LedgerState State, string? ResourceName, DateTimeOffset UpdatedUtc, string? NumberKey = null);
++
++/// <summary>Result of the loopback redirect of the OAuth installed-app flow.</summary>
++public sealed record AuthorizationCallback(string? Code, string? State, string? Error);
++
++public sealed record GoogleHttpRequest(
++    string Method,
++    string Url,
++    string? BearerToken = null,
++    string? JsonBody = null,
++    IReadOnlyDictionary<string, string>? Form = null);
++
++public sealed record GoogleHttpResponse(int StatusCode, string Body);
++
++/// <summary>Access token could not be obtained without a new interactive sign-in.</summary>
++public sealed class ReconnectRequiredException() : Exception("Google sign-in required.");
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsServices.Platform.cs b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsServices.Platform.cs
+new file mode 100644
+index 0000000..78ffa00
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsServices.Platform.cs
+@@ -0,0 +1,106 @@
++using Sefirah.Services.Settings;
++
++namespace Sefirah.Services.Integrations.GoogleContacts;
++
++/// <summary>App wiring for Google Contacts (not compiled into LogicChecks; tests use fakes).</summary>
++public static class GoogleContactsServiceCollectionExtensions
++{
++    public static IServiceCollection AddGoogleContacts(this IServiceCollection services) => services
++        .AddSingleton<IGoogleContactsSettings>(sp => (GeneralSettingsService)sp.GetRequiredService<IGeneralSettingsService>())
++#if WINDOWS
++        .AddSingleton<ISecretStore, PasswordVaultSecretStore>()
++#else
++        .AddSingleton<ISecretStore, UnavailableSecretStore>()
++#endif
++        .AddSingleton<IGoogleHttp, HttpClientGoogleHttp>()
++        .AddSingleton<IContactLedgerStore, FileContactLedgerStore>()
++        .AddSingleton<IAuthorizationCodeReceiver, LoopbackAuthorizationReceiver>()
++        .AddSingleton<IBrowserLauncher, SystemBrowserLauncher>()
++        .AddSingleton(sp => new GoogleOAuthClient(
++            sp.GetRequiredService<IGoogleContactsSettings>(), sp.GetRequiredService<ISecretStore>(), sp.GetRequiredService<IGoogleHttp>(),
++            TimeProvider.System, sp.GetRequiredService<IAuthorizationCodeReceiver>(), sp.GetRequiredService<IBrowserLauncher>()))
++        .AddSingleton(sp => new GooglePeopleContactsService(
++            sp.GetRequiredService<IGoogleContactsSettings>(), sp.GetRequiredService<GoogleOAuthClient>(), sp.GetRequiredService<IGoogleHttp>(),
++            sp.GetRequiredService<IContactLedgerStore>(), TimeProvider.System))
++        .AddSingleton<IContactsDirectory>(sp => sp.GetRequiredService<GooglePeopleContactsService>());
++}
++
++#if WINDOWS
++/// <summary>Windows Credential Locker. Values are never logged.</summary>
++public sealed class PasswordVaultSecretStore : ISecretStore
++{
++    private const string Resource = "Sefirah.GoogleContacts";
++    public bool IsAvailable => true;
++
++    public string? Get(string key)
++    {
++        try
++        {
++            var credential = new Windows.Security.Credentials.PasswordVault().Retrieve(Resource, key);
++            credential.RetrievePassword();
++            return credential.Password;
++        }
++        catch (Exception) { return null; }
++    }
++
++    public void Set(string key, string value)
++    {
++        Remove(key);
++        new Windows.Security.Credentials.PasswordVault().Add(new Windows.Security.Credentials.PasswordCredential(Resource, key, value));
++    }
++
++    public void Remove(string key)
++    {
++        try
++        {
++            var vault = new Windows.Security.Credentials.PasswordVault();
++            vault.Remove(vault.Retrieve(Resource, key));
++        }
++        catch (Exception) { }
++    }
++}
++#endif
++
++/// <summary>May throw (e.g. LaunchUriAsync failure); <see cref="GoogleOAuthClient.ConnectAsync"/> handles it.</summary>
++public sealed class SystemBrowserLauncher : IBrowserLauncher
++{
++    public async Task<bool> OpenAsync(Uri uri) => await Windows.System.Launcher.LaunchUriAsync(uri);
++}
++
++/// <summary>
++/// Ledger of contacts this app created (hashed identity keys + resourceNames), in the app's local folder.
++/// I/O errors (locked/quarantined file) propagate; the service maps them to Unavailable/Failed and never creates without the ledger.
++/// </summary>
++public sealed class FileContactLedgerStore : IContactLedgerStore
++{
++    private static string FilePath => Path.Combine(ApplicationData.Current.LocalFolder.Path, "google-contacts-ledger.json");
++    private readonly object sync = new();
++
++    public IReadOnlyList<ContactLedgerEntry> Load()
++    {
++        lock (sync)
++        {
++            try
++            {
++                return File.Exists(FilePath)
++                    ? JsonSerializer.Deserialize(File.ReadAllText(FilePath), ContactLedgerJsonContext.Default.ListContactLedgerEntry) ?? []
++                    : [];
++            }
++            catch (JsonException) { return []; }
++        }
++    }
++
++    public void Save(IReadOnlyList<ContactLedgerEntry> entries)
++    {
++        lock (sync)
++        {
++            var temp = FilePath + ".tmp";
++            File.WriteAllText(temp, JsonSerializer.Serialize(entries.ToList(), ContactLedgerJsonContext.Default.ListContactLedgerEntry));
++            File.Move(temp, FilePath, overwrite: true);
++        }
++    }
++}
++
++/// <summary>Source-generated (trim-safe) serializer for the ledger file.</summary>
++[System.Text.Json.Serialization.JsonSerializable(typeof(List<ContactLedgerEntry>))]
++internal sealed partial class ContactLedgerJsonContext : System.Text.Json.Serialization.JsonSerializerContext;
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/GoogleOAuthClient.cs b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleOAuthClient.cs
+new file mode 100644
+index 0000000..78608f0
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleOAuthClient.cs
+@@ -0,0 +1,199 @@
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json.Nodes;
++
++namespace Sefirah.Services.Integrations.GoogleContacts;
++
++/// <summary>
++/// OAuth 2.0 installed-app flow (PKCE S256 + loopback redirect) for Google People API.
++/// The interactive sign-in runs only from <see cref="ConnectAsync"/>, i.e. an explicit user action.
++/// The refresh token lives in the platform credential store; access tokens only in memory. Tokens are never logged.
++/// </summary>
++public sealed class GoogleOAuthClient(
++    IGoogleContactsSettings settings,
++    ISecretStore secrets,
++    IGoogleHttp http,
++    TimeProvider time,
++    IAuthorizationCodeReceiver receiver,
++    IBrowserLauncher browser)
++{
++    public const string RefreshTokenKey = "Sefirah.GoogleContacts.RefreshToken";
++    public const string ClientSecretKey = "Sefirah.GoogleContacts.ClientSecret";
++    public const string Scope = "https://www.googleapis.com/auth/contacts";
++    public const string AuthorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth";
++    public const string TokenEndpoint = "https://oauth2.googleapis.com/token";
++    public const string RevokeEndpoint = "https://oauth2.googleapis.com/revoke";
++    private static readonly TimeSpan SignInTimeout = TimeSpan.FromMinutes(5);
++    private static readonly TimeSpan ExpirySkew = TimeSpan.FromSeconds(60);
++
++    private readonly SemaphoreSlim gate = new(1, 1);
++    private string? accessToken;
++    private DateTimeOffset accessTokenExpiresUtc;
++
++    public bool IsConfigured => !string.IsNullOrWhiteSpace(settings.GoogleContactsClientId) && secrets.IsAvailable;
++    public bool IsConnected => secrets.IsAvailable && !string.IsNullOrEmpty(secrets.Get(RefreshTokenKey));
++
++    /// <summary>Test seam: pretend a valid access token is cached.</summary>
++    internal void SeedAccessToken(string token, DateTimeOffset expiresUtc)
++    {
++        accessToken = token;
++        accessTokenExpiresUtc = expiresUtc;
++    }
++
++    public static string CreateCodeVerifier() => Base64Url(RandomNumberGenerator.GetBytes(48));
++
++    public static string CreateCodeChallenge(string verifier) => Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
++
++    private static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
++
++    public Uri BuildAuthorizationUrl(string redirectUri, string codeChallenge, string state)
++    {
++        var query = string.Join("&", new Dictionary<string, string>
++        {
++            ["client_id"] = settings.GoogleContactsClientId.Trim(),
++            ["redirect_uri"] = redirectUri,
++            ["response_type"] = "code",
++            ["scope"] = Scope,
++            ["code_challenge"] = codeChallenge,
++            ["code_challenge_method"] = "S256",
++            ["state"] = state,
++            ["access_type"] = "offline",
++            ["prompt"] = "consent",
++        }.Select(kv => $"{kv.Key}={Uri.EscapeDataString(kv.Value)}"));
++        return new Uri($"{AuthorizationEndpoint}?{query}");
++    }
++
++    /// <summary>Interactive sign-in. Call only from an explicit user action (Settings → Připojit).</summary>
++    /// <param name="clientSecret">Optional client secret typed by the user; stored (Credential Locker) only by this explicit action.</param>
++    public async Task<ConnectResult> ConnectAsync(CancellationToken cancellationToken, string? clientSecret = null)
++    {
++        if (!IsConfigured) return new ConnectResult(ConnectStatus.NotConfigured);
++        if (!string.IsNullOrWhiteSpace(clientSecret)) secrets.Set(ClientSecretKey, clientSecret.Trim());
++        var verifier = CreateCodeVerifier();
++        var state = Base64Url(RandomNumberGenerator.GetBytes(24));
++        var redirectUri = receiver.RedirectUri;
++        var url = BuildAuthorizationUrl(redirectUri, CreateCodeChallenge(verifier), state);
++
++        AuthorizationCallback callback;
++        try
++        {
++            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
++            timeout.CancelAfter(SignInTimeout);
++            var wait = receiver.WaitForCallbackAsync(url, timeout.Token);
++            bool opened;
++            try { opened = await browser.OpenAsync(url); }
++            catch (Exception) { opened = false; }
++            if (!opened)
++            {
++                timeout.Cancel(); // stop the loopback listener
++                try { await wait; } catch (Exception) { /* cancelled listener; observed so it does not leak */ }
++                return new ConnectResult(ConnectStatus.Failed, "BROWSER");
++            }
++            callback = await wait;
++        }
++        catch (OperationCanceledException) { return new ConnectResult(ConnectStatus.Cancelled); }
++
++        if (callback.Error is not null) return new ConnectResult(ConnectStatus.Cancelled, "CONSENT_DENIED");
++        if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(callback.State ?? ""), Encoding.UTF8.GetBytes(state)))
++            return new ConnectResult(ConnectStatus.Failed, "STATE_MISMATCH");
++        if (string.IsNullOrEmpty(callback.Code)) return new ConnectResult(ConnectStatus.Failed, "NO_CODE");
++
++        var form = ClientForm();
++        form["grant_type"] = "authorization_code";
++        form["code"] = callback.Code;
++        form["code_verifier"] = verifier;
++        form["redirect_uri"] = redirectUri;
++        GoogleHttpResponse response;
++        try { response = await http.SendAsync(new GoogleHttpRequest("POST", TokenEndpoint, Form: form), cancellationToken); }
++        catch (Exception ex) when (ex is TimeoutException or HttpRequestException) { return new ConnectResult(ConnectStatus.Failed, "TOKEN_TRANSPORT"); }
++        if (response.StatusCode != 200) return new ConnectResult(ConnectStatus.Failed, $"TOKEN_{response.StatusCode}");
++
++        var json = TryParse(response.Body);
++        var refresh = json?["refresh_token"]?.GetValue<string>();
++        if (string.IsNullOrEmpty(refresh)) return new ConnectResult(ConnectStatus.Failed, "NO_REFRESH_TOKEN");
++        secrets.Set(RefreshTokenKey, refresh);
++        CacheAccessToken(json);
++        return new ConnectResult(ConnectStatus.Connected);
++    }
++
++    /// <summary>
++    /// Removes local credentials (always), then asks Google once to revoke the refresh token (best effort,
++    /// no retry, nothing logged). If revocation fails the user can still revoke at myaccount.google.com/permissions.
++    /// </summary>
++    public async Task DisconnectAsync(CancellationToken cancellationToken)
++    {
++        string? refresh;
++        await gate.WaitAsync(cancellationToken);
++        try
++        {
++            accessToken = null;
++            refresh = secrets.IsAvailable ? secrets.Get(RefreshTokenKey) : null;
++            secrets.Remove(RefreshTokenKey);
++            secrets.Remove(ClientSecretKey);
++        }
++        finally { gate.Release(); }
++
++        if (string.IsNullOrEmpty(refresh)) return;
++        try
++        {
++            await http.SendAsync(new GoogleHttpRequest("POST", RevokeEndpoint,
++                Form: new Dictionary<string, string> { ["token"] = refresh }), cancellationToken);
++        }
++        catch (Exception) { /* best effort: local copies are already gone */ }
++    }
++
++    /// <summary>Valid access token, refreshing if expired. Throws <see cref="ReconnectRequiredException"/> when sign-in is needed.</summary>
++    public async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken, bool forceRefresh = false)
++    {
++        await gate.WaitAsync(cancellationToken);
++        try
++        {
++            if (!forceRefresh && accessToken is not null && time.GetUtcNow() < accessTokenExpiresUtc - ExpirySkew)
++                return accessToken;
++
++            accessToken = null;
++            var refresh = secrets.IsAvailable ? secrets.Get(RefreshTokenKey) : null;
++            if (string.IsNullOrEmpty(refresh)) throw new ReconnectRequiredException();
++
++            var form = ClientForm();
++            form["grant_type"] = "refresh_token";
++            form["refresh_token"] = refresh;
++            var response = await http.SendAsync(new GoogleHttpRequest("POST", TokenEndpoint, Form: form), cancellationToken);
++            if (response.StatusCode is 400 or 401)
++            {
++                // invalid_grant / revoked consent: the stored token is useless, the user must sign in again.
++                secrets.Remove(RefreshTokenKey);
++                throw new ReconnectRequiredException();
++            }
++            if (response.StatusCode != 200) throw new HttpRequestException($"Token endpoint returned {response.StatusCode}.");
++
++            var json = TryParse(response.Body);
++            CacheAccessToken(json);
++            return accessToken ?? throw new ReconnectRequiredException();
++        }
++        finally { gate.Release(); }
++    }
++
++    private Dictionary<string, string> ClientForm()
++    {
++        var form = new Dictionary<string, string> { ["client_id"] = settings.GoogleContactsClientId.Trim() };
++        var secret = secrets.IsAvailable ? secrets.Get(ClientSecretKey) : null;
++        if (!string.IsNullOrEmpty(secret)) form["client_secret"] = secret;
++        return form;
++    }
++
++    private void CacheAccessToken(JsonNode? json)
++    {
++        var token = json?["access_token"]?.GetValue<string>();
++        if (string.IsNullOrEmpty(token)) return;
++        var seconds = json?["expires_in"]?.GetValue<int>() ?? 3600;
++        accessToken = token;
++        accessTokenExpiresUtc = time.GetUtcNow().AddSeconds(seconds);
++    }
++
++    private static JsonNode? TryParse(string body)
++    {
++        try { return JsonNode.Parse(body); }
++        catch (System.Text.Json.JsonException) { return null; }
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/GooglePeopleContactsService.cs b/src/Sefirah/Services/Integrations/GoogleContacts/GooglePeopleContactsService.cs
+new file mode 100644
+index 0000000..39e9c57
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/GooglePeopleContactsService.cs
+@@ -0,0 +1,383 @@
++using System.Globalization;
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json.Nodes;
++using System.Text.RegularExpressions;
++using PhoneNumbers;
++using Sefirah.Utils;
++
++namespace Sefirah.Services.Integrations.GoogleContacts;
++
++/// <summary>
++/// Google People API contact directory. Rules:
++/// - disabled until the user enables it and enters a client ID; sign-in only via <see cref="GoogleOAuthClient.ConnectAsync"/>;
++/// - dedupe by verified E.164 number (+ CRM identity when known); the local ledger also matches the number alone,
++///   so another source/CRM record for the same number never creates a second contact; several matches go to the user;
++/// - untrusted name/company/source/CRM fields are refused when they hold control/bidi characters or are too long;
++/// - nothing is written by <see cref="PrepareDraftAsync"/>; create happens only in <see cref="ConfirmCreateAsync"/>;
++/// - an interrupted create (timeout/5xx) is reconciled by searching for its draft marker, never re-POSTed blindly;
++/// - undo deletes only resourceNames this app created (local ledger).
++/// </summary>
++public sealed partial class GooglePeopleContactsService(
++    IGoogleContactsSettings settings,
++    GoogleOAuthClient auth,
++    IGoogleHttp http,
++    IContactLedgerStore ledgerStore,
++    TimeProvider time) : IContactsDirectory
++{
++    /// <summary>Agreed design (SPEC-Sefirah-auto-contacts 2026-11-10): group and "Name (Company)" display name.</summary>
++    public const string GroupName = "base.com klienti";
++    public const string CrmKeyField = "Sefirah CRM";
++    public const string DraftKeyField = "Sefirah draft";
++    private const string Api = "https://people.googleapis.com/v1/";
++    private const string ReadMask = "names,phoneNumbers,userDefined";
++    public const int MaxTextLength = 100;
++    public const int MaxCrmPartLength = 64;
++    public const int MaxUrlLength = 300;
++    private static readonly PhoneNumberUtil PhoneUtil = PhoneNumberUtil.GetInstance();
++    private static readonly HashSet<string> ContextSources = new(StringComparer.OrdinalIgnoreCase) { "hubspot", "compass", "lusha", "apollo" };
++
++    private readonly SemaphoreSlim writeGate = new(1, 1);
++
++    public GoogleOAuthClient Auth => auth;
++    public bool IsEnabled => settings.GoogleContactsEnabled && auth.IsConfigured;
++    public bool IsConnected => auth.IsConnected;
++    public event EventHandler? AvailabilityChanged;
++
++    /// <summary>Called by the settings UI after toggling, changing the client ID, connecting or disconnecting.</summary>
++    public void NotifyAvailabilityChanged() => AvailabilityChanged?.Invoke(this, EventArgs.Empty);
++
++    public async Task<DraftResult> PrepareDraftAsync(ContactContext context, CancellationToken cancellationToken)
++    {
++        if (!IsEnabled) return DraftResult.Of(DraftStatus.Disabled);
++        var name = context.Name?.Trim();
++        var source = context.Source?.Trim() ?? "";
++        var company = string.IsNullOrWhiteSpace(context.Company) ? null : context.Company.Trim();
++        // Untrusted page/CRM data: no control or bidi/format characters (fake lines in the confirmation), bounded length.
++        if (!IsSafeText(name, MaxTextLength) || !IsSafeText(company, MaxTextLength) || !IsSafeText(source, MaxCrmPartLength)
++            || context.Crm is { } c && !(IsSafeText(c.System, MaxCrmPartLength) && IsSafeText(c.PortalId, MaxCrmPartLength)
++                && IsSafeText(c.ObjectType, MaxCrmPartLength) && IsSafeText(c.ObjectId, MaxCrmPartLength)))
++            return DraftResult.Of(DraftStatus.InvalidContext);
++        if (string.IsNullOrEmpty(name) || (context.Crm is null && !ContextSources.Contains(source)))
++            return DraftResult.Of(DraftStatus.MissingContext);
++        var e164 = ToVerifiedE164(context.Number);
++        if (e164 is null) return DraftResult.Of(DraftStatus.InvalidNumber);
++
++        var key = IdentityKey(e164, context.Crm);
++        try
++        {
++            var own = await CheckLedgerAsync(key, IdentityKey(e164, null), e164, cancellationToken);
++            if (own is not null) return own;
++
++            var matches = FilterMatches(await SearchAsync(e164, cancellationToken), e164, context.Crm);
++            if (matches.Count == 1) return new DraftResult(DraftStatus.ExistingMatch, null, matches);
++            if (matches.Count > 1) return new DraftResult(DraftStatus.MultipleMatches, null, matches);
++        }
++        catch (ReconnectRequiredException) { return DraftResult.Of(DraftStatus.ReconnectRequired); }
++        catch (RateLimitedException) { return DraftResult.Of(DraftStatus.RateLimited); }
++        catch (Exception ex) when (ex is TimeoutException or HttpRequestException or GoogleApiException) { return DraftResult.Of(DraftStatus.Unavailable, ex is GoogleApiException g ? g.Code : "TRANSPORT"); }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return DraftResult.Of(DraftStatus.Unavailable, "LEDGER"); }
++
++        var draft = new ContactDraft(
++            Guid.NewGuid().ToString("N"), key, e164,
++            company is null ? name : $"{name} ({company})",
++            company, GroupName, source.Length > 0 ? source : context.Crm!.System,
++            SanitizeSourceUrl(context.SourceUrl), context.Crm);
++        return new DraftResult(DraftStatus.ReadyToCreate, draft, []);
++    }
++
++    public async Task<SaveResult> ConfirmCreateAsync(ContactDraft draft, CancellationToken cancellationToken)
++    {
++        if (!IsEnabled) return new SaveResult(SaveStatus.Disabled);
++        await writeGate.WaitAsync(cancellationToken);
++        string? existingPending = null;
++        try
++        {
++            var numberKey = IdentityKey(draft.E164Number, null);
++            var entry = FindEntry(Ledger(), draft.IdentityKey, numberKey);
++            if (entry is { State: LedgerState.Created }) return new SaveResult(SaveStatus.AlreadyCreated, entry.ResourceName);
++            if (entry is { State: LedgerState.Pending })
++            {
++                existingPending = entry.Key;
++                var found = await ReconcileAsync(entry, draft.E164Number, cancellationToken);
++                return found is null ? new SaveResult(SaveStatus.Uncertain, null, "UNRESOLVED", entry.Key) : new SaveResult(SaveStatus.Created, found);
++            }
++
++            var group = await ResolveGroupAsync(cancellationToken);
++            // Token first: a token-endpoint failure means nothing was sent, so it must not leave a Pending entry.
++            var token = await auth.GetAccessTokenAsync(cancellationToken);
++            var createUrl = $"{Api}people:createContact?personFields={ReadMask}";
++            var body = BuildPerson(draft, group).ToJsonString();
++            var pending = new ContactLedgerEntry(draft.IdentityKey, draft.DraftId, LedgerState.Pending, null, time.GetUtcNow(), numberKey);
++            Upsert(pending); // a ledger write failure throws here, before anything is sent
++            GoogleHttpResponse response;
++            try { response = await http.SendAsync(new GoogleHttpRequest("POST", createUrl, token, body), cancellationToken); }
++            catch (Exception)
++            {
++                // Timeout, network loss or cancellation after sending: the server may have committed. Keep Pending.
++                return new SaveResult(SaveStatus.Uncertain, null, "TRANSPORT", draft.IdentityKey);
++            }
++            if (response.StatusCode == 401)
++            {
++                // 401 = not processed. Refresh once and repeat once; a failed refresh means nothing was created.
++                Remove(draft.IdentityKey);
++                try { token = await auth.GetAccessTokenAsync(cancellationToken, forceRefresh: true); }
++                catch (ReconnectRequiredException) { return new SaveResult(SaveStatus.ReconnectRequired); }
++                catch (Exception ex) when (ex is TimeoutException or HttpRequestException) { return new SaveResult(SaveStatus.Failed, null, "TOKEN_TRANSPORT"); }
++                Upsert(pending with { UpdatedUtc = time.GetUtcNow() });
++                try { response = await http.SendAsync(new GoogleHttpRequest("POST", createUrl, token, body), cancellationToken); }
++                catch (Exception) { return new SaveResult(SaveStatus.Uncertain, null, "TRANSPORT", draft.IdentityKey); }
++            }
++
++            switch (response.StatusCode)
++            {
++                case 200:
++                    var resourceName = TryParse(response.Body)?["resourceName"]?.GetValue<string>();
++                    if (resourceName is null || !ResourceNameRegex().IsMatch(resourceName)) return new SaveResult(SaveStatus.Uncertain, null, "NO_RESOURCE", draft.IdentityKey);
++                    try { Upsert(pending with { State = LedgerState.Created, ResourceName = resourceName, UpdatedUtc = time.GetUtcNow() }); }
++                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* stays Pending; reconcile finds the marker later */ }
++                    return new SaveResult(SaveStatus.Created, resourceName);
++                case 429:
++                    Remove(draft.IdentityKey);
++                    return new SaveResult(SaveStatus.RateLimited, null, "HTTP_429");
++                case 401:
++                    Remove(draft.IdentityKey);
++                    return new SaveResult(SaveStatus.ReconnectRequired, null, "HTTP_401");
++                case >= 400 and < 500:
++                    Remove(draft.IdentityKey);
++                    return new SaveResult(SaveStatus.Failed, null, $"HTTP_{response.StatusCode}");
++                default:
++                    return new SaveResult(SaveStatus.Uncertain, null, $"HTTP_{response.StatusCode}", draft.IdentityKey);
++            }
++        }
++        catch (ReconnectRequiredException) { return new SaveResult(SaveStatus.ReconnectRequired); }
++        catch (RateLimitedException) { return new SaveResult(SaveStatus.RateLimited, null, "HTTP_429"); }
++        catch (Exception ex) when (ex is TimeoutException or HttpRequestException or GoogleApiException)
++        {
++            // Failure before the create request (group lookup, token, reconcile search): nothing new was sent.
++            var code = ex is GoogleApiException g ? g.Code : "TRANSPORT";
++            return existingPending is null ? new SaveResult(SaveStatus.Failed, null, code) : new SaveResult(SaveStatus.Uncertain, null, code, existingPending);
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++        {
++            // Ledger unreadable/unwritable: never create without it.
++            return new SaveResult(SaveStatus.Failed, null, "LEDGER");
++        }
++        finally { writeGate.Release(); }
++    }
++
++    public void ReleaseUncertain(string pendingKey)
++    {
++        if (Ledger().Any(e => e.Key == pendingKey && e.State == LedgerState.Pending)) Remove(pendingKey);
++    }
++
++    public async Task<UndoResult> UndoAsync(string resourceName, CancellationToken cancellationToken)
++    {
++        if (!IsEnabled) return new UndoResult(UndoStatus.Disabled);
++        try
++        {
++            var entry = Ledger().FirstOrDefault(e => e.State == LedgerState.Created && e.ResourceName == resourceName);
++            if (entry is null || !ResourceNameRegex().IsMatch(resourceName)) return new UndoResult(UndoStatus.NotOwned);
++            var response = await SendAuthorizedAsync("DELETE", $"{Api}{resourceName}:deleteContact", null, cancellationToken);
++            if (response.StatusCode is 200 or 404)
++            {
++                Remove(entry.Key);
++                return new UndoResult(UndoStatus.Deleted);
++            }
++            return new UndoResult(UndoStatus.Failed, $"HTTP_{response.StatusCode}");
++        }
++        catch (ReconnectRequiredException) { return new UndoResult(UndoStatus.ReconnectRequired); }
++        catch (Exception ex) when (ex is TimeoutException or HttpRequestException) { return new UndoResult(UndoStatus.Failed, "TRANSPORT"); }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return new UndoResult(UndoStatus.Failed, "LEDGER"); }
++    }
++
++    /// <summary>Exact identity first, then any entry for the same number (other/missing CRM identity): one number, one created contact.</summary>
++    private static ContactLedgerEntry? FindEntry(List<ContactLedgerEntry> ledger, string key, string numberKey) =>
++        ledger.FirstOrDefault(e => e.Key == key) ?? ledger.FirstOrDefault(e => e.Key == numberKey || e.NumberKey == numberKey);
++
++    private async Task<DraftResult?> CheckLedgerAsync(string key, string numberKey, string e164, CancellationToken cancellationToken)
++    {
++        var entry = FindEntry(Ledger(), key, numberKey);
++        if (entry is null) return null;
++        if (entry.State == LedgerState.Created)
++            return new DraftResult(DraftStatus.AlreadyCreatedByApp, null, [new ContactMatch(entry.ResourceName!, null, true)]);
++        await writeGate.WaitAsync(cancellationToken);
++        try
++        {
++            var found = await ReconcileAsync(entry, e164, cancellationToken);
++            return found is null
++                ? new DraftResult(DraftStatus.Uncertain, null, [], "UNRESOLVED", entry.Key)
++                : new DraftResult(DraftStatus.AlreadyCreatedByApp, null, [new ContactMatch(found, null, true)]);
++        }
++        finally { writeGate.Release(); }
++    }
++
++    /// <summary>Looks for the contact created by an interrupted request (draft marker). Never re-sends the create.</summary>
++    private async Task<string?> ReconcileAsync(ContactLedgerEntry entry, string e164, CancellationToken cancellationToken)
++    {
++        foreach (var person in await SearchAsync(e164, cancellationToken))
++        {
++            var marker = UserDefined(person, DraftKeyField);
++            var resourceName = person["resourceName"]?.GetValue<string>();
++            if (marker == entry.DraftId && resourceName is not null && ResourceNameRegex().IsMatch(resourceName))
++            {
++                Upsert(entry with { State = LedgerState.Created, ResourceName = resourceName, UpdatedUtc = time.GetUtcNow() });
++                return resourceName;
++            }
++        }
++        return null;
++    }
++
++    private async Task<List<JsonObject>> SearchAsync(string e164, CancellationToken cancellationToken)
++    {
++        // People API requires an empty warm-up query before searchContacts returns fresh results.
++        await GetJsonAsync($"{Api}people:searchContacts?query=&readMask={ReadMask}", cancellationToken);
++        var json = await GetJsonAsync($"{Api}people:searchContacts?query={Uri.EscapeDataString(e164)}&readMask={ReadMask}&pageSize=30", cancellationToken);
++        return json?["results"]?.AsArray().Select(r => r?["person"] as JsonObject).OfType<JsonObject>().ToList() ?? [];
++    }
++
++    private static List<ContactMatch> FilterMatches(List<JsonObject> people, string e164, CrmIdentity? crm)
++    {
++        var byNumber = people.Where(p => p["phoneNumbers"]?.AsArray().Any(n =>
++                PhoneNumberUtils.Normalize(PhoneNumberUtils.CleanDialInput(n?["canonicalForm"]?.GetValue<string>() ?? n?["value"]?.GetValue<string>())) == e164) == true)
++            .ToList();
++        if (crm is not null)
++        {
++            var sameCrm = byNumber.Where(p => UserDefined(p, CrmKeyField) == crm.Key).ToList();
++            if (sameCrm.Count == 1) byNumber = sameCrm;
++        }
++        return byNumber
++            .Select(p => new ContactMatch(p["resourceName"]?.GetValue<string>() ?? "", p["names"]?[0]?["displayName"]?.GetValue<string>()))
++            .Where(m => m.ResourceName.Length > 0)
++            .ToList();
++    }
++
++    private async Task<string> ResolveGroupAsync(CancellationToken cancellationToken)
++    {
++        var list = await GetJsonAsync($"{Api}contactGroups?groupFields=name&pageSize=1000", cancellationToken);
++        var existing = list?["contactGroups"]?.AsArray()
++            .FirstOrDefault(g => string.Equals(g?["name"]?.GetValue<string>(), GroupName, StringComparison.Ordinal))?["resourceName"]?.GetValue<string>();
++        if (existing is not null) return existing;
++
++        var body = new JsonObject { ["contactGroup"] = new JsonObject { ["name"] = GroupName } }.ToJsonString();
++        var response = await SendAuthorizedAsync("POST", $"{Api}contactGroups", body, cancellationToken);
++        if (response.StatusCode == 429) throw new RateLimitedException();
++        if (response.StatusCode != 200) throw new GoogleApiException($"GROUP_HTTP_{response.StatusCode}");
++        return TryParse(response.Body)?["resourceName"]?.GetValue<string>() ?? throw new GoogleApiException("GROUP_NO_RESOURCE");
++    }
++
++    private static JsonObject BuildPerson(ContactDraft draft, string groupResourceName)
++    {
++        var userDefined = new JsonArray(
++            new JsonObject { ["key"] = "Source", ["value"] = draft.Source },
++            new JsonObject { ["key"] = DraftKeyField, ["value"] = draft.DraftId });
++        if (draft.SourceUrl is not null) userDefined.Add((JsonNode)new JsonObject { ["key"] = "Source URL", ["value"] = draft.SourceUrl });
++        if (draft.Crm is not null) userDefined.Add((JsonNode)new JsonObject { ["key"] = CrmKeyField, ["value"] = draft.Crm.Key });
++
++        var person = new JsonObject
++        {
++            ["names"] = new JsonArray(new JsonObject { ["unstructuredName"] = draft.DisplayName }),
++            ["phoneNumbers"] = new JsonArray(new JsonObject { ["value"] = draft.E164Number, ["type"] = "work" }),
++            ["userDefined"] = userDefined,
++            ["memberships"] = new JsonArray(new JsonObject
++            {
++                ["contactGroupMembership"] = new JsonObject { ["contactGroupResourceName"] = groupResourceName }
++            }),
++        };
++        if (draft.Company is not null) person["organizations"] = new JsonArray(new JsonObject { ["name"] = draft.Company });
++        return person;
++    }
++
++    private async Task<JsonNode?> GetJsonAsync(string url, CancellationToken cancellationToken)
++    {
++        var response = await SendAuthorizedAsync("GET", url, null, cancellationToken);
++        if (response.StatusCode == 429) throw new RateLimitedException();
++        if (response.StatusCode == 401) throw new ReconnectRequiredException();
++        if (response.StatusCode != 200) throw new GoogleApiException($"HTTP_{response.StatusCode}");
++        return TryParse(response.Body);
++    }
++
++    /// <summary>Sends with a bearer token; on 401 refreshes once and repeats once (401 means the request was not processed).</summary>
++    private async Task<GoogleHttpResponse> SendAuthorizedAsync(string method, string url, string? json, CancellationToken cancellationToken)
++    {
++        var token = await auth.GetAccessTokenAsync(cancellationToken);
++        var response = await http.SendAsync(new GoogleHttpRequest(method, url, token, json), cancellationToken);
++        if (response.StatusCode != 401) return response;
++        token = await auth.GetAccessTokenAsync(cancellationToken, forceRefresh: true);
++        return await http.SendAsync(new GoogleHttpRequest(method, url, token, json), cancellationToken);
++    }
++
++    /// <summary>Unsalted SHA-256: pseudonymization only (phone numbers are brute-forceable), not protection.</summary>
++    private static string IdentityKey(string e164, CrmIdentity? crm) =>
++        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{e164}|{crm?.Key}")));
++
++    private static string? UserDefined(JsonObject person, string key) =>
++        person["userDefined"]?.AsArray().FirstOrDefault(u => u?["key"]?.GetValue<string>() == key)?["value"]?.GetValue<string>();
++
++    /// <summary>
++    /// E.164 only for numbers with an explicit international prefix ('+' or '00') that libphonenumber deems possible.
++    /// A national-format number is refused instead of being guessed from the Windows region.
++    /// </summary>
++    private static string? ToVerifiedE164(string? raw)
++    {
++        var cleaned = PhoneNumberUtils.CleanDialInput(raw);
++        if (cleaned.StartsWith("00", StringComparison.Ordinal)) cleaned = "+" + cleaned[2..];
++        if (!cleaned.StartsWith('+')) return null;
++        try
++        {
++            var parsed = PhoneUtil.Parse(cleaned, "ZZ");
++            if (!PhoneUtil.IsPossibleNumber(parsed)) return null;
++            var e164 = PhoneUtil.Format(parsed, PhoneNumberFormat.E164);
++            return E164Regex().IsMatch(e164) ? e164 : null;
++        }
++        catch (NumberParseException) { return null; }
++    }
++
++    /// <summary>Empty is allowed; otherwise bounded length and no control/format (CR/LF, bidi override, zero-width) characters.</summary>
++    private static bool IsSafeText(string? value, int maxLength) =>
++        string.IsNullOrEmpty(value) || (value.Length <= maxLength && !value.Any(ch =>
++            char.IsControl(ch) || CharUnicodeInfo.GetUnicodeCategory(ch) is UnicodeCategory.Format or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator));
++
++    /// <summary>https only, without user info, query and fragment (they can carry tokens/session IDs), bounded length.</summary>
++    private static string? SanitizeSourceUrl(string? url)
++    {
++        if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.Scheme != Uri.UriSchemeHttps) return null;
++        var clean = $"{u.Scheme}://{u.Authority}{u.AbsolutePath}";
++        return clean.Length <= MaxUrlLength ? clean : null;
++    }
++
++    private static JsonNode? TryParse(string body)
++    {
++        try { return JsonNode.Parse(body); }
++        catch (System.Text.Json.JsonException) { return null; }
++    }
++
++    private List<ContactLedgerEntry> Ledger() => ledgerStore.Load().ToList();
++
++    private void Upsert(ContactLedgerEntry entry)
++    {
++        var entries = Ledger();
++        entries.RemoveAll(e => e.Key == entry.Key);
++        entries.Add(entry);
++        ledgerStore.Save(entries);
++    }
++
++    private void Remove(string key)
++    {
++        var entries = Ledger();
++        if (entries.RemoveAll(e => e.Key == key) > 0) ledgerStore.Save(entries);
++    }
++
++    [GeneratedRegex(@"^\+[1-9]\d{6,14}$")]
++    private static partial Regex E164Regex();
++
++    [GeneratedRegex(@"^people/[A-Za-z0-9_-]+$")]
++    private static partial Regex ResourceNameRegex();
++
++    private sealed class RateLimitedException() : Exception("Rate limited.");
++
++    private sealed class GoogleApiException(string code) : Exception(code)
++    {
++        public string Code { get; } = code;
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/HttpClientGoogleHttp.cs b/src/Sefirah/Services/Integrations/GoogleContacts/HttpClientGoogleHttp.cs
+new file mode 100644
+index 0000000..4f1f8e1
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/HttpClientGoogleHttp.cs
+@@ -0,0 +1,31 @@
++using System.Net.Http.Headers;
++using System.Text;
++
++namespace Sefirah.Services.Integrations.GoogleContacts;
++
++/// <summary>Production <see cref="IGoogleHttp"/>. No automatic retries; request/response bodies are never logged.</summary>
++public sealed class HttpClientGoogleHttp : IGoogleHttp
++{
++    private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromSeconds(20) };
++
++    public async Task<GoogleHttpResponse> SendAsync(GoogleHttpRequest request, CancellationToken cancellationToken)
++    {
++        using var message = new HttpRequestMessage(new HttpMethod(request.Method), request.Url);
++        if (request.BearerToken is not null)
++            message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", request.BearerToken);
++        if (request.Form is not null)
++            message.Content = new FormUrlEncodedContent(request.Form);
++        else if (request.JsonBody is not null)
++            message.Content = new StringContent(request.JsonBody, Encoding.UTF8, "application/json");
++
++        try
++        {
++            using var response = await Client.SendAsync(message, cancellationToken);
++            return new GoogleHttpResponse((int)response.StatusCode, await response.Content.ReadAsStringAsync(cancellationToken));
++        }
++        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
++        {
++            throw new TimeoutException("Google request timed out.");
++        }
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/IContactsDirectory.cs b/src/Sefirah/Services/Integrations/GoogleContacts/IContactsDirectory.cs
+new file mode 100644
+index 0000000..888493e
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/IContactsDirectory.cs
+@@ -0,0 +1,71 @@
++namespace Sefirah.Services.Integrations.GoogleContacts;
++
++/// <summary>
++/// Saves client contacts to an external address book. Draft-and-confirm only: <see cref="PrepareDraftAsync"/>
++/// never writes; <see cref="ConfirmCreateAsync"/> is called only after the user saw the draft and confirmed it.
++/// </summary>
++public interface IContactsDirectory
++{
++    bool IsEnabled { get; }
++    bool IsConnected { get; }
++    /// <summary>Raised when enable/client ID/connection state changed (settings, connect, disconnect).</summary>
++    event EventHandler? AvailabilityChanged;
++    Task<DraftResult> PrepareDraftAsync(ContactContext context, CancellationToken cancellationToken);
++    Task<SaveResult> ConfirmCreateAsync(ContactDraft draft, CancellationToken cancellationToken);
++    /// <summary>
++    /// User checked the address book after an uncertain create and found nothing; allows one new attempt.
++    /// <paramref name="pendingKey"/> is the <c>PendingKey</c> of the Uncertain result shown to the user (survives restarts).
++    /// </summary>
++    void ReleaseUncertain(string pendingKey);
++    /// <summary>Deletes a contact only if this app created it.</summary>
++    Task<UndoResult> UndoAsync(string resourceName, CancellationToken cancellationToken);
++}
++
++/// <summary>User settings; the feature is off and has no client ID until the user configures it.</summary>
++public interface IGoogleContactsSettings
++{
++    bool GoogleContactsEnabled { get; set; }
++    string GoogleContactsClientId { get; set; }
++}
++
++/// <summary>Platform credential store (Windows PasswordVault). Values are never logged.</summary>
++public interface ISecretStore
++{
++    bool IsAvailable { get; }
++    string? Get(string key);
++    void Set(string key, string value);
++    void Remove(string key);
++}
++
++/// <summary>Secret store for platforms without a credential locker: Google sign-in stays unavailable.</summary>
++public sealed class UnavailableSecretStore : ISecretStore
++{
++    public bool IsAvailable => false;
++    public string? Get(string key) => null;
++    public void Set(string key, string value) => throw new PlatformNotSupportedException("No secure credential store on this platform.");
++    public void Remove(string key) { }
++}
++
++public interface IContactLedgerStore
++{
++    IReadOnlyList<ContactLedgerEntry> Load();
++    void Save(IReadOnlyList<ContactLedgerEntry> entries);
++}
++
++/// <summary>HTTP seam so tests never reach Google. Timeouts surface as <see cref="TimeoutException"/>.</summary>
++public interface IGoogleHttp
++{
++    Task<GoogleHttpResponse> SendAsync(GoogleHttpRequest request, CancellationToken cancellationToken);
++}
++
++public interface IBrowserLauncher
++{
++    Task<bool> OpenAsync(Uri uri);
++}
++
++/// <summary>Loopback redirect receiver for the installed-app OAuth flow.</summary>
++public interface IAuthorizationCodeReceiver
++{
++    string RedirectUri { get; }
++    Task<AuthorizationCallback> WaitForCallbackAsync(Uri authorizationUrl, CancellationToken cancellationToken);
++}
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/LoopbackAuthorizationReceiver.cs b/src/Sefirah/Services/Integrations/GoogleContacts/LoopbackAuthorizationReceiver.cs
+new file mode 100644
+index 0000000..86f9bac
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/LoopbackAuthorizationReceiver.cs
+@@ -0,0 +1,88 @@
++using System.Net;
++using System.Net.Sockets;
++using System.Text;
++
++namespace Sefirah.Services.Integrations.GoogleContacts;
++
++/// <summary>
++/// One-shot loopback receiver for the OAuth redirect (RFC 8252). Listens on 127.0.0.1 only, on a random free port,
++/// only while a sign-in started by the user is waiting. Uses a raw socket so no URL ACL/admin rights are needed.
++/// </summary>
++public sealed class LoopbackAuthorizationReceiver : IAuthorizationCodeReceiver
++{
++    private TcpListener? listener;
++
++    public string RedirectUri
++    {
++        get
++        {
++            listener ??= StartListener();
++            return $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/";
++        }
++    }
++
++    private static TcpListener StartListener()
++    {
++        var l = new TcpListener(IPAddress.Loopback, 0);
++        l.Start();
++        return l;
++    }
++
++    public async Task<AuthorizationCallback> WaitForCallbackAsync(Uri authorizationUrl, CancellationToken cancellationToken)
++    {
++        var active = listener ??= StartListener();
++        try
++        {
++            while (true)
++            {
++                using var client = await active.AcceptTcpClientAsync(cancellationToken);
++                using var stream = client.GetStream();
++                var requestLine = await ReadRequestLineAsync(stream, cancellationToken);
++                var target = requestLine?.Split(' ') is [ "GET", var path, ..] ? path : null;
++                var query = target is not null && target.StartsWith("/?") ? ParseQuery(target[2..]) : null;
++                if (query is null || (!query.ContainsKey("code") && !query.ContainsKey("error")))
++                {
++                    await WriteAsync(stream, "404 Not Found", "", cancellationToken);
++                    continue;
++                }
++                await WriteAsync(stream, "200 OK", "<!doctype html><meta charset=\"utf-8\"><p>Přihlášení ke Google dokončeno. Toto okno můžete zavřít a vrátit se do Sefirah.</p>", cancellationToken);
++                return new AuthorizationCallback(query.GetValueOrDefault("code"), query.GetValueOrDefault("state"), query.GetValueOrDefault("error"));
++            }
++        }
++        finally
++        {
++            active.Stop();
++            listener = null;
++        }
++    }
++
++    private static async Task<string?> ReadRequestLineAsync(NetworkStream stream, CancellationToken cancellationToken)
++    {
++        var buffer = new byte[8192];
++        var read = 0;
++        while (read < buffer.Length)
++        {
++            var n = await stream.ReadAsync(buffer.AsMemory(read), cancellationToken);
++            if (n == 0) break;
++            read += n;
++            var text = Encoding.ASCII.GetString(buffer, 0, read);
++            var end = text.IndexOf("\r\n", StringComparison.Ordinal);
++            if (end >= 0) return text[..end];
++        }
++        return null;
++    }
++
++    private static Dictionary<string, string> ParseQuery(string query) =>
++        query.Split('&', StringSplitOptions.RemoveEmptyEntries)
++            .Select(p => p.Split('=', 2))
++            .GroupBy(p => Uri.UnescapeDataString(p[0]))
++            .ToDictionary(g => g.Key, g => Uri.UnescapeDataString(g.First().Length > 1 ? g.First()[1].Replace('+', ' ') : ""));
++
++    private static async Task WriteAsync(NetworkStream stream, string status, string html, CancellationToken cancellationToken)
++    {
++        var body = Encoding.UTF8.GetBytes(html);
++        var head = Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
++        await stream.WriteAsync(head, cancellationToken);
++        await stream.WriteAsync(body, cancellationToken);
++    }
++}
+diff --git a/src/Sefirah/Services/Settings/GeneralSettingsService.GoogleContacts.cs b/src/Sefirah/Services/Settings/GeneralSettingsService.GoogleContacts.cs
+new file mode 100644
+index 0000000..6777103
+--- /dev/null
++++ b/src/Sefirah/Services/Settings/GeneralSettingsService.GoogleContacts.cs
+@@ -0,0 +1,21 @@
++using Sefirah.Services.Integrations.GoogleContacts;
++
++namespace Sefirah.Services.Settings;
++
++// Separate partial file to keep merges with other settings changes simple.
++internal sealed partial class GeneralSettingsService : IGoogleContactsSettings
++{
++    /// <summary>Off by default; nothing is sent to Google until the user enables it and signs in.</summary>
++    public bool GoogleContactsEnabled
++    {
++        get => Get(false);
++        set => Set(value);
++    }
++
++    /// <summary>OAuth client ID of the user's own Google Cloud "Desktop app" client. Not a secret.</summary>
++    public string GoogleContactsClientId
++    {
++        get => Get(string.Empty) ?? string.Empty;
++        set => Set(value);
++    }
++}
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.GoogleContacts.cs b/src/Sefirah/ViewModels/CallsPageViewModel.GoogleContacts.cs
+new file mode 100644
+index 0000000..63320a3
+--- /dev/null
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.GoogleContacts.cs
+@@ -0,0 +1,200 @@
++using Sefirah.Services.Integrations.GoogleContacts;
++
++namespace Sefirah.ViewModels;
++
++// "Uložit do Google Contacts" after a call (F12). Draft-and-confirm: nothing is written without the user's click.
++public sealed partial class CallsPageViewModel
++{
++    private IContactsDirectory ContactsDirectory => Ioc.Default.GetRequiredService<IContactsDirectory>();
++    private ContactContext? dialContactContext;
++    private bool contactsAvailabilitySubscribed;
++
++    /// <summary>Messages of the Google Contacts action, kept apart from <see cref="DialStatus"/> so the call state stays visible.</summary>
++    [ObservableProperty]
++    public partial string GoogleContactStatus { get; set; } = string.Empty;
++
++    /// <summary>
++    /// Integration seam for the CRM dial context (F08): set when a dial came from HubSpot/Compass/… with name and company.
++    /// Every new dial (manual or external) clears the previous context first, so call this after <see cref="PrepareExternalDial"/>.
++    /// A number typed by hand has no context, so the save action stays hidden for it.
++    /// </summary>
++    public void SetDialContactContext(ContactContext? context)
++    {
++        if (!contactsAvailabilitySubscribed)
++        {
++            ContactsDirectory.AvailabilityChanged += (_, _) => OnPropertyChanged(nameof(CanSaveToGoogleContacts));
++            contactsAvailabilitySubscribed = true;
++        }
++        dialContactContext = context;
++        GoogleContactStatus = string.Empty;
++        OnPropertyChanged(nameof(CanSaveToGoogleContacts));
++    }
++
++    /// <summary>A new dial starts: the previous person's context must not be saved for it.</summary>
++    private void ClearDialContactContext()
++    {
++        if (dialContactContext is null) return;
++        SetDialContactContext(null);
++    }
++
++    public bool CanSaveToGoogleContacts => dialContactContext is not null && ContactsDirectory.IsEnabled && ContactsDirectory.IsConnected;
++
++    [RelayCommand]
++    private async Task SaveToGoogleContactsAsync()
++    {
++        if (dialContactContext is not { } context || App.MainWindow.Content?.XamlRoot is not { } root) return;
++        var prepared = await ContactsDirectory.PrepareDraftAsync(context, CancellationToken.None);
++        switch (prepared.Status)
++        {
++            case DraftStatus.ReadyToCreate when prepared.Draft is { } draft:
++                var confirm = new ContentDialog
++                {
++                    Title = "Uložit do Google Contacts?",
++                    Content = DraftView(draft),
++                    PrimaryButtonText = "Uložit",
++                    CloseButtonText = "Zrušit",
++                    DefaultButton = ContentDialogButton.Close,
++                    XamlRoot = root,
++                };
++                if (await confirm.ShowAsync() != ContentDialogResult.Primary)
++                {
++                    GoogleContactStatus = "Kontakt nebyl uložen.";
++                    return;
++                }
++                await ConfirmGoogleDraftAsync(draft, root);
++                break;
++            case DraftStatus.MultipleMatches:
++                var list = new ListView
++                {
++                    ItemsSource = prepared.Matches.Select(m => $"{m.DisplayName ?? "(bez jména)"} · {m.ResourceName}").ToList(),
++                    SelectionMode = ListViewSelectionMode.Single,
++                };
++                var choose = new ContentDialog
++                {
++                    Title = "Číslo má v Google Contacts více kontaktů",
++                    Content = list,
++                    PrimaryButtonText = "Použít vybraný",
++                    CloseButtonText = "Zrušit",
++                    XamlRoot = root,
++                };
++                GoogleContactStatus = await choose.ShowAsync() == ContentDialogResult.Primary && list.SelectedIndex >= 0
++                    ? $"Vybrán existující kontakt {prepared.Matches[list.SelectedIndex].DisplayName}; nic nebylo zapsáno ani sloučeno."
++                    : "Žádný kontakt nebyl vybrán; nic nebylo zapsáno.";
++                break;
++            case DraftStatus.Uncertain:
++                await ShowUncertainAsync(root, prepared.PendingKey);
++                break;
++            default:
++                GoogleContactStatus = DescribeDraft(prepared);
++                if (prepared.Status == DraftStatus.ReconnectRequired) OnPropertyChanged(nameof(CanSaveToGoogleContacts));
++                break;
++        }
++    }
++
++    /// <summary>Every field that will be written, each as its own label + value (untrusted text cannot fake extra lines).</summary>
++    private static StackPanel DraftView(ContactDraft draft)
++    {
++        var panel = new StackPanel { Spacing = 4 };
++        void Row(string label, string? value)
++        {
++            if (string.IsNullOrEmpty(value)) return;
++            panel.Children.Add(new TextBlock { Text = label, Opacity = 0.7 });
++            panel.Children.Add(new TextBlock { Text = value, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
++        }
++        Row("Jméno", draft.DisplayName);
++        Row("Firma (organizace)", draft.Company);
++        Row("Číslo", draft.E164Number);
++        Row("Skupina", draft.GroupName);
++        Row("Zdroj", draft.Source);
++        Row("Odkaz na zdroj (bez parametrů)", draft.SourceUrl);
++        Row("CRM záznam", draft.Crm?.Key);
++        panel.Children.Add(new TextBlock
++        {
++            Text = $"Pro dohledání se ke kontaktu přidá interní pole „{GooglePeopleContactsService.DraftKeyField}“ s náhodným ID.",
++            TextWrapping = TextWrapping.Wrap,
++            Opacity = 0.7,
++        });
++        return panel;
++    }
++
++    private async Task ConfirmGoogleDraftAsync(ContactDraft draft, XamlRoot root)
++    {
++        var saved = await ContactsDirectory.ConfirmCreateAsync(draft, CancellationToken.None);
++        switch (saved.Status)
++        {
++            case SaveStatus.Created when saved.ResourceName is { } resourceName:
++                var done = new ContentDialog
++                {
++                    Title = "Uloženo do Google Contacts",
++                    Content = $"{draft.DisplayName} ve skupině {draft.GroupName}.",
++                    PrimaryButtonText = "Vrátit zpět",
++                    CloseButtonText = "OK",
++                    DefaultButton = ContentDialogButton.Close,
++                    XamlRoot = root,
++                };
++                if (await done.ShowAsync() == ContentDialogResult.Primary)
++                {
++                    var undo = await ContactsDirectory.UndoAsync(resourceName, CancellationToken.None);
++                    GoogleContactStatus = undo.Status == UndoStatus.Deleted ? "Uložení vráceno, kontakt smazán." : $"Vrácení se nezdařilo ({undo.Status}).";
++                }
++                else GoogleContactStatus = "Kontakt uložen do Google Contacts.";
++                break;
++            case SaveStatus.Uncertain:
++                await ShowUncertainAsync(root, saved.PendingKey);
++                break;
++            default:
++                GoogleContactStatus = saved.Status switch
++                {
++                    SaveStatus.AlreadyCreated => "Kontakt už byl touto aplikací uložen; nic nového nevzniklo.",
++                    SaveStatus.ReconnectRequired => "Připojte znovu Google účet (Nastavení → General).",
++                    SaveStatus.RateLimited => "Google dočasně omezil požadavky, zkuste to později. Nic nebylo uloženo.",
++                    SaveStatus.Disabled => "Ukládání do Google Contacts je vypnuté.",
++                    _ => $"Uložení se nezdařilo ({saved.Code}).",
++                };
++                if (saved.Status == SaveStatus.ReconnectRequired) OnPropertyChanged(nameof(CanSaveToGoogleContacts));
++                break;
++        }
++    }
++
++    /// <summary>
++    /// The release applies only to <paramref name="pendingKey"/>, the ledger entry of the result being shown
++    /// (also after an app restart), never to another contact's pending save.
++    /// </summary>
++    private async Task ShowUncertainAsync(XamlRoot root, string? pendingKey)
++    {
++        var dialog = new ContentDialog
++        {
++            Title = "Výsledek uložení není jistý",
++            Content = "Spojení s Googlem se přerušilo. Aplikace kontakt znovu neodešle, aby nevznikl duplikát. Zkontrolujte Google Contacts a akci zopakujte.",
++            CloseButtonText = "OK",
++            XamlRoot = root,
++        };
++        if (pendingKey is not null) dialog.PrimaryButtonText = "Kontakt tam není, povolit nový pokus";
++        if (await dialog.ShowAsync() == ContentDialogResult.Primary && pendingKey is not null)
++        {
++            try
++            {
++                ContactsDirectory.ReleaseUncertain(pendingKey);
++                GoogleContactStatus = "Nový pokus povolen; uložení vyžaduje opět potvrzení.";
++            }
++            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++            {
++                GoogleContactStatus = "Místní evidenci kontaktů nelze zapsat; nový pokus nebyl povolen.";
++            }
++        }
++        else GoogleContactStatus = "Výsledek uložení není jistý; zkontrolujte Google Contacts.";
++    }
++
++    private static string DescribeDraft(DraftResult result) => result.Status switch
++    {
++        DraftStatus.Disabled => "Ukládání do Google Contacts je vypnuté.",
++        DraftStatus.MissingContext => "Chybí jméno a zdroj z CRM; ručně zadané číslo se neukládá.",
++        DraftStatus.InvalidContext => "Údaje z CRM obsahují neplatné znaky nebo jsou příliš dlouhé; nic nebylo zapsáno.",
++        DraftStatus.InvalidNumber => "Číslo nemá mezinárodní předvolbu (+ nebo 00) nebo není platné; nic nebylo zapsáno.",
++        DraftStatus.ReconnectRequired => "Připojte znovu Google účet (Nastavení → General).",
++        DraftStatus.ExistingMatch => "Kontakt v Google Contacts už existuje; nic nebylo zapsáno.",
++        DraftStatus.AlreadyCreatedByApp => "Kontakt už byl touto aplikací uložen; nic nového nevzniklo.",
++        DraftStatus.RateLimited => "Google dočasně omezil požadavky, zkuste to později.",
++        _ => $"Google Contacts nejsou dostupné ({result.Code}).",
++    };
++}
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.cs b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+index 7079ef1..2d61881 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+@@ -300,6 +300,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+             ShowExternalDialMessage("Tento požadavek už byl zpracován; číslo ani kontakt se nemění a hovor se znovu nevytáčí.");
+             return;
+         }
++        ClearDialContactContext();
+         PhoneNumber = number;
+         UpdateContactContext(number);
+         RequestShowDialer();
+@@ -474,6 +475,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+             return;
+         }
+         manualDialInProgress = true;
++        ClearDialContactContext();
+         displayExternalDialStatus = false;
+         CanCancelExternalDial = false;
+         if (fromHistory)
+diff --git a/src/Sefirah/ViewModels/Settings/GeneralViewModel.GoogleContacts.cs b/src/Sefirah/ViewModels/Settings/GeneralViewModel.GoogleContacts.cs
+new file mode 100644
+index 0000000..f405414
+--- /dev/null
++++ b/src/Sefirah/ViewModels/Settings/GeneralViewModel.GoogleContacts.cs
+@@ -0,0 +1,75 @@
++using Sefirah.Services.Integrations.GoogleContacts;
++
++namespace Sefirah.ViewModels.Settings;
++
++// Google Contacts settings (F12). Separate partial file so other settings changes merge cleanly.
++public sealed partial class GeneralViewModel
++{
++    private GooglePeopleContactsService GoogleContacts => Ioc.Default.GetRequiredService<GooglePeopleContactsService>();
++    private IGoogleContactsSettings GoogleSettings => Ioc.Default.GetRequiredService<IGoogleContactsSettings>();
++    private ISecretStore GoogleSecrets => Ioc.Default.GetRequiredService<ISecretStore>();
++
++    public bool GoogleContactsEnabled
++    {
++        get => GoogleSettings.GoogleContactsEnabled;
++        set
++        {
++            if (value == GoogleSettings.GoogleContactsEnabled) return;
++            GoogleSettings.GoogleContactsEnabled = value;
++            OnPropertyChanged();
++            OnPropertyChanged(nameof(GoogleContactsStatus));
++            GoogleContacts.NotifyAvailabilityChanged();
++        }
++    }
++
++    public string GoogleContactsClientId
++    {
++        get => GoogleSettings.GoogleContactsClientId;
++        set
++        {
++            value = value?.Trim() ?? string.Empty;
++            if (value == GoogleSettings.GoogleContactsClientId) return;
++            GoogleSettings.GoogleContactsClientId = value;
++            // A client secret belongs to one client ID; never reuse it for another client.
++            if (GoogleSecrets.IsAvailable) GoogleSecrets.Remove(GoogleOAuthClient.ClientSecretKey);
++            OnPropertyChanged();
++            OnPropertyChanged(nameof(GoogleContactsStatus));
++            GoogleContacts.NotifyAvailabilityChanged();
++        }
++    }
++
++    [ObservableProperty]
++    public partial string GoogleContactsMessage { get; set; } = string.Empty;
++
++    public string GoogleContactsStatus =>
++        !GoogleSecrets.IsAvailable ? "Na této platformě chybí bezpečné úložiště přihlášení, funkce není dostupná."
++        : GoogleContacts.IsConnected ? (GoogleContactsEnabled ? "Účet připojen. Kontakt se uloží až po vašem potvrzení." : "Účet připojen, ukládání je vypnuté.")
++        : string.IsNullOrWhiteSpace(GoogleContactsClientId) ? "Vypnuto: zadejte OAuth Client ID z vlastního Google Cloud projektu."
++        : "Účet není připojen.";
++
++    /// <param name="clientSecret">Current PasswordBox content; stored only now (explicit action), never per keystroke. Empty keeps the stored one.</param>
++    [RelayCommand]
++    private async Task ConnectGoogleAsync(string? clientSecret)
++    {
++        GoogleContactsMessage = "Dokončete přihlášení v prohlížeči…";
++        var result = await GoogleContacts.Auth.ConnectAsync(CancellationToken.None, clientSecret);
++        GoogleContactsMessage = result.Status switch
++        {
++            ConnectStatus.Connected => "Připojeno.",
++            ConnectStatus.NotConfigured => "Chybí Client ID nebo bezpečné úložiště.",
++            ConnectStatus.Cancelled => "Přihlášení zrušeno.",
++            _ => $"Přihlášení se nezdařilo ({result.Code}).",
++        };
++        OnPropertyChanged(nameof(GoogleContactsStatus));
++        GoogleContacts.NotifyAvailabilityChanged();
++    }
++
++    [RelayCommand]
++    private async Task DisconnectGoogleAsync()
++    {
++        await GoogleContacts.Auth.DisconnectAsync(CancellationToken.None);
++        GoogleContactsMessage = "Odpojeno, uložené přihlášení bylo smazáno a Google požádán o jeho zneplatnění.";
++        OnPropertyChanged(nameof(GoogleContactsStatus));
++        GoogleContacts.NotifyAvailabilityChanged();
++    }
++}
+diff --git a/src/Sefirah/Views/CallsPage.xaml b/src/Sefirah/Views/CallsPage.xaml
+index 1d10562..00aed76 100644
+--- a/src/Sefirah/Views/CallsPage.xaml
++++ b/src/Sefirah/Views/CallsPage.xaml
+@@ -211,6 +211,9 @@
+                 <TextBlock Text="{x:Bind ViewModel.DialStatus, Mode=OneWay}" TextWrapping="Wrap" TextAlignment="Center" />
+                 <Button Content="Cancel waiting call" HorizontalAlignment="Center" Click="CancelExternalDial_Click"
+                     Visibility="{x:Bind ViewModel.CanCancelExternalDial, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
++                <Button Content="Uložit do Google Contacts" HorizontalAlignment="Center" Command="{x:Bind ViewModel.SaveToGoogleContactsCommand}"
++                    Visibility="{x:Bind ViewModel.CanSaveToGoogleContacts, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
++                <TextBlock Text="{x:Bind ViewModel.GoogleContactStatus, Mode=OneWay}" TextWrapping="Wrap" TextAlignment="Center" />
+             </StackPanel>
+             <Button
+                 x:Name="DialerBackButton"
+diff --git a/src/Sefirah/Views/Settings/GeneralPage.xaml b/src/Sefirah/Views/Settings/GeneralPage.xaml
+index eaae3ab..ec0bbb3 100644
+--- a/src/Sefirah/Views/Settings/GeneralPage.xaml
++++ b/src/Sefirah/Views/Settings/GeneralPage.xaml
+@@ -85,6 +85,35 @@
+                     <ToggleSwitch IsOn="{x:Bind ViewModel.ExportCallLog, Mode=TwoWay}" />
+                 </wuc:SettingsCard>
+ 
++                <!--  Google Contacts (F12): off until configured; saving always needs confirmation  -->
++                <wuc:SettingsCard Description="{x:Bind ViewModel.GoogleContactsStatus, Mode=OneWay}" Header="Ukládat klienty do Google Contacts">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE77B;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <ToggleSwitch IsOn="{x:Bind ViewModel.GoogleContactsEnabled, Mode=TwoWay}" />
++                </wuc:SettingsCard>
++                <wuc:SettingsCard Description="{x:Bind ViewModel.GoogleContactsMessage, Mode=OneWay}" Header="Google účet (OAuth)">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE72E;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <StackPanel Orientation="Horizontal" Spacing="8">
++                        <TextBox
++                            MinWidth="200"
++                            PlaceholderText="OAuth Client ID"
++                            Text="{x:Bind ViewModel.GoogleContactsClientId, Mode=TwoWay}" />
++                        <!--  Not bound: the secret is read and stored only when Připojit is clicked  -->
++                        <PasswordBox
++                            x:Name="GoogleClientSecretBox"
++                            MinWidth="140"
++                            PlaceholderText="Client secret (volitelné)" />
++                        <Button
++                            Command="{x:Bind ViewModel.ConnectGoogleCommand}"
++                            CommandParameter="{x:Bind GoogleClientSecretBox.Password, Mode=OneWay}"
++                            Content="Připojit" />
++                        <Button Command="{x:Bind ViewModel.DisconnectGoogleCommand}" Content="Odpojit" />
++                    </StackPanel>
++                </wuc:SettingsCard>
++
+                 <!--  Backdrop material -->
+                 <wuc:SettingsCard Header="{helpers:ResourceString Name=BackdropMaterial}">
+                     <wuc:SettingsCard.HeaderIcon>

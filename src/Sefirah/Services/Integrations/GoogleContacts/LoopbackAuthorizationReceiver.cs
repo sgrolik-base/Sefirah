@@ -45,8 +45,8 @@ public sealed class LoopbackAuthorizationReceiver : IAuthorizationCodeReceiver
                     await WriteAsync(stream, "404 Not Found", "", cancellationToken);
                     continue;
                 }
-                await WriteAsync(stream, "200 OK", "<!doctype html><meta charset=\"utf-8\"><p>Přihlášení ke Google dokončeno. Toto okno můžete zavřít a vrátit se do Sefirah.</p>", cancellationToken);
-                return new AuthorizationCallback(query.GetValueOrDefault("code"), query.GetValueOrDefault("state"), query.GetValueOrDefault("error"));
+                await WriteAsync(stream, "200 OK", "<!doctype html><meta charset=\"utf-8\"><p>Přihlášení dokončeno. Toto okno můžete zavřít a vrátit se do Sefirah.</p>", cancellationToken);
+                return new AuthorizationCallback(query.GetValueOrDefault("code"), query.GetValueOrDefault("state"), query.GetValueOrDefault("error"), query.GetValueOrDefault("iss"));
             }
         }
         finally

@@ -34,7 +34,8 @@ test('rejects USSD, unicode digits, extensions and lists', () => {
 });
 
 test('rejects unknown source, bad id and bad clock', () => {
-  assert.equal(dial.buildDialRequestUri({ ...base, source: 'lusha' }), null);
+  assert.equal(dial.buildDialRequestUri({ ...base, source: 'zoominfo' }), null);
+  assert.equal(dial.buildDialRequestUri({ ...base, source: 'Lusha' }), null);
   assert.equal(dial.buildDialRequestUri({ ...base, requestId: 'short' }), null);
   assert.equal(dial.buildDialRequestUri({ ...base, requestId: 'has space 123' }), null);
   assert.equal(dial.buildDialRequestUri({ ...base, nowSeconds: -1 }), null);

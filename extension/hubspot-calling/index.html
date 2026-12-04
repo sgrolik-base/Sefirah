@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- No network access: the SDK talks to HubSpot via postMessage only. frame-ancestors cannot be set from a meta tag;
+     the widget checks its embedder itself (hubspot-calling.js). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Sefirah – volání z HubSpotu</title>
+<link rel="stylesheet" href="widget.css">
+</head>
+<body>
+<main>
+  <h1>Sefirah</h1>
+  <p id="status" role="status">Načítání…</p>
+  <p id="number" hidden></p>
+  <a id="dial" hidden>Volat přes Sefirah</a>
+  <label class="toggle"><input type="checkbox" id="enabled"> Volání přes Sefirah v tomto prohlížeči zapnuto</label>
+  <p class="note">Widget nic nevytáčí sám. Po kliknutí na „Volat přes Sefirah“ se prohlížeč zeptá na otevření aplikace Sefirah; v ní musí být zapnuto Nastavení → General → Volání z CRM (sefirah:dial). Stav hovoru HubSpotu nehlásí.</p>
+</main>
+<script src="../src/dialrequest.js"></script>
+<script src="hubspot-calling.js"></script>
+<script type="module" src="widget.js"></script>
+</body>
+</html>

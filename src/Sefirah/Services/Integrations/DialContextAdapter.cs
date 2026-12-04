@@ -75,6 +75,24 @@ public static class DialContextAdapter
     }
 
     /// <summary>
+    /// The Compass client named by the stored dial contexts of a number (<c>sefirah:dial</c> from a Compass client page), when exactly
+    /// one distinct client is named; otherwise null. A plain <c>tel:</c> call stores no context, so the user searches and picks instead.
+    /// Unverified: the link is unauthenticated, and it is not known whether the id in the Compass client URL is the HubSpot company id
+    /// <c>log_client_contact</c> expects. The draft therefore only offers it as a choice marked "z odkazu (neověřeno)", never preselected.
+    /// </summary>
+    public static Compass.CompassClient? CompassClientFor(IReadOnlyList<DialContext> contexts)
+    {
+        var found = contexts
+            .Where(c => c.Source == DialSource.Compass && c.Crm is { ObjectType: "client" })
+            .GroupBy(c => c.Crm!.ObjectId)
+            .ToList();
+        if (found.Count != 1)
+            return null;
+        var name = found[0].Select(c => c.DisplayName?.Trim()).FirstOrDefault(n => !string.IsNullOrEmpty(n));
+        return new Compass.CompassClient(found[0].Key, name ?? "Klient " + found[0].Key, "z odkazu (neověřeno)");
+    }
+
+    /// <summary>
     /// Post-call draft with the verified link record as the preselected dial context (shown as "z odkazu"); the same record found
     /// by phone is not listed twice. Without a verified record the draft is built from the phone matches only.
     /// </summary>

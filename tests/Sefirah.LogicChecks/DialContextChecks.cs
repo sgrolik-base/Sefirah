@@ -34,12 +34,25 @@ static class DialContextChecks
         check("dialrequest compass client identity", P(Uri("&type=client&oid=4521&ret=" + global::System.Uri.EscapeDataString("https://compass.basetools.cz/clients/4521"), src: "compass"))
             is { Error: DialRequestError.None, Request: { Source: DialSource.Compass, Crm: { PortalId: null, ObjectType: "client", ObjectId: "4521" } } });
 
+        // F14: page-context sources (Lusha/Apollo): number + optional name only, never a CRM identity or a return URL.
+        foreach (var (src, expected) in new[] { ("apollo", DialSource.Apollo), ("lusha", DialSource.Lusha) })
+        {
+            check("dialrequest " + src + " source with page name parses", P(Uri("&name=Jan%20Nov%C3%A1k", src: src)) is { Error: DialRequestError.None, Request: { Crm: null, ReturnUrl: null, DisplayName: "Jan Novák" } r } && r.Source == expected);
+            check("dialrequest " + src + " rejects CRM identity", Rejected(Uri(HubSpotIdentity, src: src), DialRequestError.BadCrmIdentity)
+                && Rejected(Uri("&type=client&oid=1", src: src), DialRequestError.BadCrmIdentity));
+            foreach (var ret in new[] { "https://app.apollo.io/", "https://dashboard.lusha.com/", "https://app.hubspot.com/contacts/1/record/0-1/2" })
+                check("dialrequest " + src + " rejects return url " + ret, Rejected(Uri("&ret=" + global::System.Uri.EscapeDataString(ret), src: src), DialRequestError.BadReturnUrl));
+            check("dialrequest " + src + " return url helper always false", !DialRequestParser.IsAllowedReturnUrl(new System.Uri("https://app.apollo.io/"), expected, new CrmIdentity(null, "client", "1")));
+        }
+        const string ApolloFixture = "sefirah:dial?v=1&id=req-0001-abcd&n=%2B420000000101&src=apollo&ts=1800000000&exp=1800000120&name=Jana%20Testov%C3%A1";
+        check("dialrequest extension-built apollo fixture accepted", P(ApolloFixture) is { Error: DialRequestError.None, Request: { Source: DialSource.Apollo, DisplayName: "Jana Testová", Crm: null } });
+
         // Contract rejections
         check("dialrequest null rejected", P(null).Error == DialRequestError.NotDialRequest);
         foreach (var v in new[] { "2", "0", "1.0", "", "01" }) check("dialrequest bad version " + v, Rejected(Uri(v: v), DialRequestError.BadVersion));
         check("dialrequest missing version", Rejected("sefirah:dial?id=req-0001-abcd&n=%2B420000000101&src=hubspot&ts=" + Ts + "&exp=" + Exp, DialRequestError.BadVersion));
         check("dialrequest oversize payload", Rejected(Uri("&name=" + new string('a', 2100)), DialRequestError.TooLarge));
-        foreach (var src in new[] { "lusha", "HubSpot", "", "hubspot%00", "javascript" }) check("dialrequest unknown source " + src, Rejected(Uri(src: src), DialRequestError.UnknownSource));
+        foreach (var src in new[] { "zoominfo", "Lusha", "HubSpot", "", "hubspot%00", "javascript" }) check("dialrequest unknown source " + src, Rejected(Uri(src: src), DialRequestError.UnknownSource));
         check("dialrequest expired", Rejected(Uri(ts: "1799999000", exp: "1799999100"), DialRequestError.Expired));
         check("dialrequest expiry exactly now is expired", Rejected(Uri(ts: "1799999990", exp: "1800000000"), DialRequestError.Expired));
         check("dialrequest lifetime over 5 minutes rejected", Rejected(Uri(exp: "1800000400"), DialRequestError.BadTimestamps));
@@ -118,5 +131,9 @@ static class DialContextChecks
         for (var i = 0; i < ContactContextStore.Capacity + 5; i++)
             capped.Remember(P(Uri($"&portal=1&type=0-1&oid={i + 1}", id: $"req-cap-{i:D4}")).Request! with { CreatedAtUtc = Now, ExpiresAtUtc = Now.AddSeconds(60) });
         check("context store bounded", capped.Count == ContactContextStore.Capacity);
+        var page = new ContactContextStore(clock).Remember(P(Uri("&name=Jana%20Testov%C3%A1", src: "lusha", id: "req-0005-abcd")).Request!);
+        check("context lusha label says unverified page source", page.Label == "Podle odkazu (neověřeno): Lusha (stránka) · Jana Testová");
+        check("context apollo label", new ContactContextStore(clock).Remember(P(Uri(src: "apollo", id: "req-0006-abcd")).Request!).Label == "Podle odkazu (neověřeno): Apollo (stránka) · bez jména");
+        check("context lusha has no open url", new ContactContextStore(clock).GetOpenUrl(page) is null);
     }
 }

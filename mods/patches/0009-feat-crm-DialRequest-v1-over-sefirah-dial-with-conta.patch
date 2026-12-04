@@ -1,0 +1,814 @@
+From 1a7f4547b3ebf015d51769601f7cf28e087bb612 Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:16:55 +0100
+Subject: [PATCH 09/15] feat(crm): DialRequest v1 over sefirah:dial with
+ contact context (F06-F08)
+
+Mod export: squash of feat/crm-dial-context (f9f54fa, 89cf98c) as merged in ecf22f4. Off by default (Volani z CRM).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Sefirah/App.xaml.cs                       |  35 +++-
+ .../Data/Contracts/IGeneralSettingsService.cs |  10 ++
+ src/Sefirah/Data/Models/DialRequest.cs        |  18 ++
+ src/Sefirah/Helpers/AppLifecycleHelper.cs     |   1 +
+ src/Sefirah/Services/ContactContextStore.cs   | 102 +++++++++++
+ .../Services/ExternalDialCoordinator.cs       |   9 +-
+ src/Sefirah/Services/ExternalDialDispatch.cs  |  69 +++++++
+ .../Settings/GeneralSettingsService.cs        |  12 ++
+ src/Sefirah/Utils/DialRequestParser.cs        | 169 ++++++++++++++++++
+ src/Sefirah/Utils/ExternalLinkParser.cs       |   8 +-
+ src/Sefirah/ViewModels/CallsPageViewModel.cs  |  91 +++++++++-
+ .../ViewModels/Settings/GeneralViewModel.cs   |  13 ++
+ src/Sefirah/Views/CallsPage.xaml              |   7 +
+ src/Sefirah/Views/CallsPage.xaml.cs           |   3 +
+ src/Sefirah/Views/Settings/GeneralPage.xaml   |   8 +
+ 15 files changed, 545 insertions(+), 10 deletions(-)
+ create mode 100644 src/Sefirah/Data/Models/DialRequest.cs
+ create mode 100644 src/Sefirah/Services/ContactContextStore.cs
+ create mode 100644 src/Sefirah/Services/ExternalDialDispatch.cs
+ create mode 100644 src/Sefirah/Utils/DialRequestParser.cs
+
+diff --git a/src/Sefirah/App.xaml.cs b/src/Sefirah/App.xaml.cs
+index 52569cd..30fa888 100644
+--- a/src/Sefirah/App.xaml.cs
++++ b/src/Sefirah/App.xaml.cs
+@@ -185,6 +185,16 @@ public partial class App : Application
+     /// <summary>Handles tel:/sms: links, otherwise parses sefirah://&lt;package&gt; and launches scrcpy for that package.</summary>
+     private static async void HandleProtocolActivationArgs(ProtocolActivatedEventArgs protocolArgs)
+     {
++        // DialRequest v1 (sefirah:dial?...) is checked first so it never falls through to scrcpy mirroring.
++        if (DialRequestParser.IsDialRequestUri(protocolArgs.Uri.OriginalString))
++        {
++            var parsed = DialRequestParser.Parse(protocolArgs.Uri.OriginalString, DateTimeOffset.UtcNow);
++            if (parsed.Request is { } request)
++                QueueExternalLink(new ExternalLink(false, [request.Number], null) { DialRequest = request }, false);
++            else
++                QueueExternalLink(null, true);
++            return;
++        }
+         var link = ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString);
+         if (link is not null)
+         {
+@@ -216,7 +226,7 @@ public partial class App : Application
+             switch (activatedEventArgs.Data)
+             {
+                 case ProtocolActivatedEventArgs protocolArgs:
+-                    if (ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString) is not null || protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase))
++                    if (ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString) is not null || protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase) || DialRequestParser.IsDialRequestUri(protocolArgs.Uri.OriginalString))
+                         ShowMainWindow();
+                     HandleProtocolActivationArgs(protocolArgs);
+                     break;
+@@ -246,6 +256,7 @@ public partial class App : Application
+     private static bool externalDecisionOpen;
+     private static int rejectedExternalLinks;
+     private static long externalGeneration;
++    private static DialRequestReplayGuard? dialRequestReplay;
+ 
+     private static void QueueExternalLink(ExternalLink? link, bool rejection)
+     {
+@@ -286,15 +297,29 @@ public partial class App : Application
+                 {
+                     // A queued request must never be delayed by a dialog or a previous call.
+                     var call = Ioc.Default.GetService<ICallFeature>();
+-                    if (modalWasShown || callDispatched || call?.PrimaryCall is not null || call?.SecondaryCall is not null ||
+-                        DateTimeOffset.UtcNow - activation.ReceivedAt >= TimeSpan.FromSeconds(60))
++                    var generalSettings = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService;
++                    dialRequestReplay ??= new DialRequestReplayGuard(() => generalSettings.RecentDialRequests, value => generalSettings.RecentDialRequests = value);
++                    var now = DateTimeOffset.UtcNow;
++                    var decision = ExternalDialDispatch.Decide(activation, now,
++                        modalWasShown || callDispatched || call?.PrimaryCall is not null || call?.SecondaryCall is not null,
++                        generalSettings.AcceptCrmDialRequests, dialRequestReplay);
++                    if (decision.Kind == ExternalDialDispatchKind.Drop)
+                     {
+                         rejectedExternalLinks++;
+                         continue;
+                     }
++                    if (decision.Kind != ExternalDialDispatchKind.Dispatch)
++                    {
++                        Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowExternalDialMessage(decision.Kind == ExternalDialDispatchKind.Disabled
++                            ? "Volání z CRM (sefirah:dial) je vypnuté. Zapněte ho v Nastavení → General."
++                            : "Tento požadavek už byl zpracován; číslo ani kontakt se nemění a hovor se znovu nevytáčí.");
++                        mainPage.NavigateToPage("Calls");
++                        continue;
++                    }
+                     callDispatched = true;
+-                    var dialImmediately = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.AutoDialTelLinks;
+-                    Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(activation.Id, link.Numbers[0], dialImmediately, DateTimeOffset.UtcNow - activation.ReceivedAt);
++                    var dialImmediately = generalSettings.AutoDialTelLinks;
++                    // A DialRequest keys the coordinator by its requestId and never waits past its own expiry.
++                    Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(decision.RequestId!, link.Numbers[0], dialImmediately, now - activation.ReceivedAt, link.DialRequest, decision.ExpiresAt);
+                     mainPage.NavigateToPage("Calls");
+                     continue;
+                 }
+diff --git a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+index d0da1e0..52cc0da 100644
+--- a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
++++ b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+@@ -19,6 +19,16 @@ public interface IGeneralSettingsService : IBaseSettingsService, INotifyProperty
+     /// </summary>
+     bool AutoDialTelLinks { get; set; }
+ 
++    /// <summary>
++    /// Gets or sets whether sefirah:dial requests (HubSpot/Compass context) are accepted. Off by default.
++    /// </summary>
++    bool AcceptCrmDialRequests { get; set; }
++
++    /// <summary>
++    /// Ids of accepted DialRequests with their expiry ("id:expUnix|..."), kept at most 5 minutes so a replay cannot dial after a restart.
++    /// </summary>
++    string RecentDialRequests { get; set; }
++
+     /// <summary>
+     /// Gets or sets whether the call history is exported to Documents\Sefirah\call-log.json/.csv.
+     /// </summary>
+diff --git a/src/Sefirah/Data/Models/DialRequest.cs b/src/Sefirah/Data/Models/DialRequest.cs
+new file mode 100644
+index 0000000..1b0430f
+--- /dev/null
++++ b/src/Sefirah/Data/Models/DialRequest.cs
+@@ -0,0 +1,18 @@
++namespace Sefirah.Data.Models;
++
++/// <summary>Where a DialRequest v1 claims to come from. A hint only: a URI never proves its origin.</summary>
++public enum DialSource { HubSpot, Compass, Tel, Other }
++
++/// <summary>CRM record reference: HubSpot portal + object type + object id, or a Compass client id.</summary>
++public sealed record CrmIdentity(string? PortalId, string ObjectType, string ObjectId);
++
++/// <summary>Validated DialRequest v1 carried over the sefirah:dial protocol activation.</summary>
++public sealed record DialRequestV1(
++    string RequestId,
++    string Number,
++    DialSource Source,
++    DateTimeOffset CreatedAtUtc,
++    DateTimeOffset ExpiresAtUtc,
++    CrmIdentity? Crm,
++    string? DisplayName,
++    Uri? ReturnUrl);
+diff --git a/src/Sefirah/Helpers/AppLifecycleHelper.cs b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+index ffcac36..a5bc489 100644
+--- a/src/Sefirah/Helpers/AppLifecycleHelper.cs
++++ b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+@@ -138,6 +138,7 @@ public static class AppLifecycleHelper
+                 .AddSingleton<Lazy<IMessageHandler>>(sp => new Lazy<IMessageHandler>(() => sp.GetRequiredService<IMessageHandler>()))
+                 .AddSingleton<IAdbService, AdbService>()
+                 .AddSingleton<IScreenMirrorService, ScreenMirrorService>()
++                .AddSingleton(_ => new ContactContextStore(TimeProvider.System))
+ 
+                 // ViewModels
+                 .AddSingleton<MainPageViewModel>()
+diff --git a/src/Sefirah/Services/ContactContextStore.cs b/src/Sefirah/Services/ContactContextStore.cs
+new file mode 100644
+index 0000000..03ad791
+--- /dev/null
++++ b/src/Sefirah/Services/ContactContextStore.cs
+@@ -0,0 +1,102 @@
++using Sefirah.Data.Models;
++using Sefirah.Utils;
++
++namespace Sefirah.Services;
++
++/// <summary>Who a dial was for, as claimed by the DialRequest. Kept in memory only, never logged.</summary>
++public sealed record ContactContext(string RequestId, string Number, DialSource Source, string? DisplayName, CrmIdentity? Crm, Uri? ReturnUrl)
++{
++    /// <summary>Everything here comes from an unauthenticated link, so the UI always says so.</summary>
++    public string Label => $"Podle odkazu (neověřeno): {SourceLabel} · {DisplayName ?? "bez jména"}";
++    private string SourceLabel => Source switch
++    {
++        DialSource.HubSpot => "HubSpot",
++        DialSource.Compass => "Compass",
++        DialSource.Tel => "Odkaz tel:",
++        _ => "Jiný zdroj"
++    };
++    public override string ToString() => Label;
++}
++
++public enum ContactContextMatch { None, Single, Multiple }
++
++public sealed record ContactContextResolution(ContactContextMatch Match, IReadOnlyList<ContactContext> Candidates);
++
++/// <summary>
++/// In-memory context for recent dials. One match is shown, several matches require a user choice,
++/// no match means the dial continues with the number only.
++/// </summary>
++public sealed class ContactContextStore(TimeProvider clock)
++{
++    public const int Capacity = 20;
++    public static readonly TimeSpan Retention = TimeSpan.FromHours(8);
++
++    private readonly object gate = new();
++    private readonly List<(ContactContext Context, DateTimeOffset StoredAt)> entries = [];
++
++    public ContactContext? Current { get; private set; }
++
++    public int Count { get { lock (gate) return entries.Count; } }
++
++    /// <summary>Stores the explicit context of a validated request and makes it current.</summary>
++    public ContactContext Remember(DialRequestV1 request)
++    {
++        var context = new ContactContext(request.RequestId, request.Number, request.Source, request.DisplayName, request.Crm, request.ReturnUrl);
++        lock (gate)
++        {
++            Prune();
++            entries.RemoveAll(e => SameIdentity(e.Context, context));
++            entries.Add((context, clock.GetUtcNow()));
++            if (entries.Count > Capacity) entries.RemoveRange(0, entries.Count - Capacity);
++            Current = context;
++        }
++        return context;
++    }
++
++    /// <summary>Finds stored contexts for a number as candidates only: Current stays empty until the user picks one.</summary>
++    public ContactContextResolution Resolve(string? number)
++    {
++        lock (gate)
++        {
++            Prune();
++            var matches = string.IsNullOrWhiteSpace(number) ? [] : entries.Select(e => e.Context).Where(c => PhoneNumberUtils.IsMatch(c.Number, number)).ToList();
++            var match = matches.Count switch { 0 => ContactContextMatch.None, 1 => ContactContextMatch.Single, _ => ContactContextMatch.Multiple };
++            Current = null;
++            return new(match, matches);
++        }
++    }
++
++    public bool Choose(ContactContext context)
++    {
++        lock (gate)
++        {
++            Prune();
++            if (!entries.Any(e => e.Context == context)) return false;
++            Current = context;
++            return true;
++        }
++    }
++
++    /// <summary>The CRM link for a context, re-validated against the allowlist at the moment of opening.</summary>
++    public Uri? GetOpenUrl(ContactContext context) =>
++        DialRequestParser.IsAllowedReturnUrl(context.ReturnUrl, context.Source, context.Crm) ? context.ReturnUrl : null;
++
++    public void Clear()
++    {
++        lock (gate)
++        {
++            entries.Clear();
++            Current = null;
++        }
++    }
++
++    private void Prune()
++    {
++        var cutoff = clock.GetUtcNow() - Retention;
++        entries.RemoveAll(e => e.StoredAt <= cutoff);
++        if (Current is not null && !entries.Any(e => e.Context == Current)) Current = null;
++    }
++
++    private static bool SameIdentity(ContactContext a, ContactContext b) =>
++        a.Source == b.Source && PhoneNumberUtils.IsMatch(a.Number, b.Number) && a.Crm == b.Crm && (a.Crm is not null || a.DisplayName == b.DisplayName);
++}
+diff --git a/src/Sefirah/Services/ExternalDialCoordinator.cs b/src/Sefirah/Services/ExternalDialCoordinator.cs
+index 766adf6..a0312fb 100644
+--- a/src/Sefirah/Services/ExternalDialCoordinator.cs
++++ b/src/Sefirah/Services/ExternalDialCoordinator.cs
+@@ -21,7 +21,13 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
+     public ExternalDialStatus Status { get; private set; }
+     public event Action? Changed;
+ 
+-    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready, TimeSpan? queuedFor = null)
++    public bool HasSeen(string id)
++    {
++        lock (gate) return seen.Contains(id);
++    }
++
++    /// <param name="expiresAt">Absolute expiry of a DialRequest; the wait for a device never runs past it.</param>
++    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready, TimeSpan? queuedFor = null, DateTimeOffset? expiresAt = null)
+     {
+         lock (gate)
+         {
+@@ -34,6 +40,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
+             RejectedDuringSubmission = false;
+             if (!autoDial) { SetStatus(ExternalDialStatus.Prefilled); return true; }
+             remaining = TimeSpan.FromSeconds(60) - (queuedFor > TimeSpan.Zero ? queuedFor.Value : TimeSpan.Zero);
++            if (expiresAt is { } deadline && deadline - clock.GetUtcNow() is var untilExpiry && untilExpiry < remaining) remaining = untilExpiry;
+             if (remaining <= TimeSpan.Zero) { SetStatus(ExternalDialStatus.Expired); return true; }
+             started = clock.GetTimestamp();
+             pending = new CancellationTokenSource();
+diff --git a/src/Sefirah/Services/ExternalDialDispatch.cs b/src/Sefirah/Services/ExternalDialDispatch.cs
+new file mode 100644
+index 0000000..ea209e3
+--- /dev/null
++++ b/src/Sefirah/Services/ExternalDialDispatch.cs
+@@ -0,0 +1,69 @@
++using Sefirah.Data.Models;
++using Sefirah.Utils;
++
++namespace Sefirah.Services;
++
++public enum ExternalDialDispatchKind { Drop, Disabled, AlreadyProcessed, Dispatch }
++
++public sealed record ExternalDialDispatchDecision(ExternalDialDispatchKind Kind, string? RequestId = null, DateTimeOffset? ExpiresAt = null);
++
++/// <summary>Decides what happens to a queued tel:/sefirah:dial call activation. Pure, so the guarantees are testable.</summary>
++public static class ExternalDialDispatch
++{
++    public static readonly TimeSpan MaxQueueAge = TimeSpan.FromSeconds(60);
++
++    /// <param name="blocked">A dialog was shown, a call was already dispatched in this pass, or a call is active.</param>
++    public static ExternalDialDispatchDecision Decide(ExternalActivation activation, DateTimeOffset now, bool blocked, bool acceptCrmDialRequests, DialRequestReplayGuard replay)
++    {
++        var request = activation.Link?.DialRequest;
++        if (blocked || now - activation.ReceivedAt >= MaxQueueAge || request?.ExpiresAtUtc <= now) return new(ExternalDialDispatchKind.Drop);
++        if (request is null) return new(ExternalDialDispatchKind.Dispatch, activation.Id);
++        // Disabled by default until the user turns it on in Settings → General.
++        if (!acceptCrmDialRequests) return new(ExternalDialDispatchKind.Disabled);
++        // Persisted, so a replayed URI cannot dial again even after an app restart.
++        if (!replay.TryAccept(request, now)) return new(ExternalDialDispatchKind.AlreadyProcessed);
++        return new(ExternalDialDispatchKind.Dispatch, DialRequestParser.ActivationId(request), request.ExpiresAtUtc);
++    }
++}
++
++/// <summary>
++/// Remembers accepted DialRequest ids until they expire (at most 5 minutes), stored as "id:expUnix|..." text
++/// so the check survives a restart. Ids are [A-Za-z0-9_-] only, so the separators cannot collide.
++/// </summary>
++public sealed class DialRequestReplayGuard(Func<string?> load, Action<string> save)
++{
++    public const int Capacity = 256;
++    private readonly object gate = new();
++
++    public bool HasSeen(string requestId, DateTimeOffset now)
++    {
++        lock (gate) return Load(now).Any(e => e.Id == requestId);
++    }
++
++    /// <summary>Records the id and returns true, or returns false when the id was already accepted.</summary>
++    public bool TryAccept(DialRequestV1 request, DateTimeOffset now)
++    {
++        lock (gate)
++        {
++            var entries = Load(now);
++            if (entries.Any(e => e.Id == request.RequestId)) return false;
++            entries.Add((request.RequestId, request.ExpiresAtUtc.ToUnixTimeSeconds()));
++            if (entries.Count > Capacity) entries.RemoveRange(0, entries.Count - Capacity);
++            save(string.Join('|', entries.Select(e => $"{e.Id}:{e.Expires}")));
++            return true;
++        }
++    }
++
++    private List<(string Id, long Expires)> Load(DateTimeOffset now)
++    {
++        var list = new List<(string, long)>();
++        var nowSeconds = now.ToUnixTimeSeconds();
++        foreach (var item in (load() ?? string.Empty).Split('|', StringSplitOptions.RemoveEmptyEntries))
++        {
++            var parts = item.Split(':');
++            if (parts.Length == 2 && parts[0].Length > 0 && long.TryParse(parts[1], out var expires) && expires > nowSeconds)
++                list.Add((parts[0], expires));
++        }
++        return list;
++    }
++}
+diff --git a/src/Sefirah/Services/Settings/GeneralSettingsService.cs b/src/Sefirah/Services/Settings/GeneralSettingsService.cs
+index 66f53d4..7213c95 100644
+--- a/src/Sefirah/Services/Settings/GeneralSettingsService.cs
++++ b/src/Sefirah/Services/Settings/GeneralSettingsService.cs
+@@ -34,6 +34,18 @@ internal sealed partial class GeneralSettingsService : BaseObservableJsonSetting
+         set => Set(value);
+     }
+ 
++    public bool AcceptCrmDialRequests
++    {
++        get => Get(false);
++        set => Set(value);
++    }
++
++    public string RecentDialRequests
++    {
++        get => Get(string.Empty);
++        set => Set(value);
++    }
++
+     public bool ExportCallLog
+     {
+         get => Get(true);
+diff --git a/src/Sefirah/Utils/DialRequestParser.cs b/src/Sefirah/Utils/DialRequestParser.cs
+new file mode 100644
+index 0000000..33b9d76
+--- /dev/null
++++ b/src/Sefirah/Utils/DialRequestParser.cs
+@@ -0,0 +1,169 @@
++using Sefirah.Data.Models;
++
++namespace Sefirah.Utils;
++
++public enum DialRequestError { None, NotDialRequest, TooLarge, Malformed, DuplicateParameter, UnknownParameter, BadVersion, BadRequestId, UnknownSource, BadNumber, BadTimestamps, Expired, BadCrmIdentity, BadDisplayName, BadReturnUrl }
++
++public sealed record DialRequestParseResult(DialRequestV1? Request, DialRequestError Error);
++
++/// <summary>
++/// Strict parser for DialRequest v1: <c>sefirah:dial?v=1&amp;id=..&amp;n=..&amp;src=..&amp;ts=..&amp;exp=..[&amp;portal=..&amp;type=..&amp;oid=..&amp;name=..&amp;ret=..]</c>.
++/// Every field is an untrusted hint; nothing here proves which web page created the URI.
++/// </summary>
++public static class DialRequestParser
++{
++    public const int MaxUriLength = 2048;
++    public const int MaxDisplayNameLength = 80;
++    public const int MaxReturnUrlLength = 512;
++    public static readonly TimeSpan MaxLifetime = TimeSpan.FromMinutes(5);
++    public static readonly TimeSpan ClockSkew = TimeSpan.FromMinutes(1);
++
++    private const string Prefix = "sefirah:dial?";
++    private static readonly HashSet<string> Required = ["v", "id", "n", "src", "ts", "exp"];
++    private static readonly HashSet<string> Optional = ["portal", "type", "oid", "name", "ret"];
++    private static readonly string[] HubSpotHosts = ["app.hubspot.com", "app-eu1.hubspot.com"];
++    private static readonly string[] CompassHosts = ["compass.basetools.cz"];
++    private static readonly HashSet<string> HubSpotTypes = ["contact", "company", "deal", "0-1", "0-2", "0-3"];
++
++    /// <summary>True for anything shaped like a dial request, so it can never fall through to scrcpy mirroring.</summary>
++    public static bool IsDialRequestUri(string? rawUri)
++    {
++        if (rawUri is null || !rawUri.StartsWith("sefirah:", StringComparison.OrdinalIgnoreCase)) return false;
++        var rest = rawUri["sefirah:".Length..].TrimStart('/');
++        if (!rest.StartsWith("dial", StringComparison.OrdinalIgnoreCase)) return false;
++        return rest.Length == 4 || rest[4] is '?' or '/' or '#';
++    }
++
++    /// <summary>Stable activation key: a replayed request id maps to the same key in ExternalDialCoordinator.</summary>
++    public static string ActivationId(DialRequestV1 request) => "dialrequest:" + request.RequestId;
++
++    public static DialRequestParseResult Parse(string? rawUri, DateTimeOffset now)
++    {
++        if (!IsDialRequestUri(rawUri)) return Fail(DialRequestError.NotDialRequest);
++        if (rawUri!.Length > MaxUriLength) return Fail(DialRequestError.TooLarge);
++        if (!rawUri.StartsWith(Prefix, StringComparison.Ordinal) || rawUri.Contains('#')) return Fail(DialRequestError.Malformed);
++
++        var values = new Dictionary<string, string>(StringComparer.Ordinal);
++        foreach (var pair in rawUri[Prefix.Length..].Split('&'))
++        {
++            var eq = pair.IndexOf('=');
++            if (eq <= 0) return Fail(DialRequestError.Malformed);
++            var key = pair[..eq];
++            if (!Required.Contains(key) && !Optional.Contains(key)) return Fail(DialRequestError.UnknownParameter);
++            if (!values.TryAdd(key, pair[(eq + 1)..])) return Fail(DialRequestError.DuplicateParameter);
++        }
++
++        if (values.GetValueOrDefault("v") != "1") return Fail(DialRequestError.BadVersion);
++
++        var id = values.GetValueOrDefault("id") ?? string.Empty;
++        if (id.Length is < 8 or > 64 || !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')) return Fail(DialRequestError.BadRequestId);
++
++        DialSource? source = values.GetValueOrDefault("src") switch
++        {
++            "hubspot" => DialSource.HubSpot,
++            "compass" => DialSource.Compass,
++            "tel" => DialSource.Tel,
++            "other" => DialSource.Other,
++            _ => null
++        };
++        if (source is null) return Fail(DialRequestError.UnknownSource);
++
++        // Reuse the strict tel: validation (single percent-decoding, ASCII digits only, no USSD/extension/list).
++        var rawNumber = values.GetValueOrDefault("n") ?? string.Empty;
++        var link = rawNumber.Length == 0 ? null : ExternalLinkParser.Parse("tel:" + rawNumber);
++        if (link is not { IsSms: false, Numbers.Count: 1 } || !PhoneNumberUtils.IsPhoneNumber(link.Numbers[0])) return Fail(DialRequestError.BadNumber);
++        var number = link.Numbers[0];
++
++        if (!TryUnixSeconds(values.GetValueOrDefault("ts"), out var created) || !TryUnixSeconds(values.GetValueOrDefault("exp"), out var expires)
++            || expires <= created || expires - created > MaxLifetime || created > now + ClockSkew)
++            return Fail(DialRequestError.BadTimestamps);
++        if (expires <= now) return Fail(DialRequestError.Expired);
++
++        if (!TryIdentity(source.Value, values, out var crm)) return Fail(DialRequestError.BadCrmIdentity);
++
++        string? name = null;
++        if (values.TryGetValue("name", out var rawName))
++        {
++            name = Decode(rawName)?.Trim();
++            if (name is null || name.Length is 0 or > MaxDisplayNameLength || name.Any(IsUnsafeTextChar)) return Fail(DialRequestError.BadDisplayName);
++        }
++
++        Uri? returnUrl = null;
++        if (values.TryGetValue("ret", out var rawReturn))
++        {
++            var decoded = Decode(rawReturn);
++            if (decoded is null || decoded.Length > MaxReturnUrlLength || decoded.Any(c => c == '\\' || char.IsWhiteSpace(c) || char.IsControl(c))
++                || !Uri.TryCreate(decoded, UriKind.Absolute, out returnUrl) || !IsAllowedReturnUrl(returnUrl, source.Value, crm))
++                return Fail(DialRequestError.BadReturnUrl);
++        }
++
++        return new(new DialRequestV1(id, number, source.Value, created, expires, crm, name, returnUrl), DialRequestError.None);
++    }
++
++    /// <summary>
++    /// Only https on the default port, no user info, no query or fragment, a host that belongs to the claimed source,
++    /// and exactly the record page of the request's own CRM identity.
++    /// </summary>
++    public static bool IsAllowedReturnUrl(Uri? url, DialSource source, CrmIdentity? crm)
++    {
++        if (crm is null || url is not { IsAbsoluteUri: true } || url.Scheme != Uri.UriSchemeHttps || !url.IsDefaultPort || url.UserInfo.Length > 0
++            || url.Query.Length > 0 || url.Fragment.Length > 0) return false;
++        var hosts = source switch { DialSource.HubSpot => HubSpotHosts, DialSource.Compass => CompassHosts, _ => [] };
++        if (!hosts.Contains(url.IdnHost.ToLowerInvariant())) return false;
++        var path = url.AbsolutePath.EndsWith('/') ? url.AbsolutePath[..^1] : url.AbsolutePath;
++        return source switch
++        {
++            DialSource.HubSpot when crm.ObjectType.StartsWith("0-", StringComparison.Ordinal) => path == $"/contacts/{crm.PortalId}/record/{crm.ObjectType}/{crm.ObjectId}",
++            DialSource.HubSpot => path == $"/contacts/{crm.PortalId}/{crm.ObjectType}/{crm.ObjectId}",
++            DialSource.Compass => path == $"/clients/{crm.ObjectId}",
++            _ => false
++        };
++    }
++
++    private static bool TryIdentity(DialSource source, Dictionary<string, string> values, out CrmIdentity? crm)
++    {
++        crm = null;
++        var portal = values.GetValueOrDefault("portal");
++        var type = values.GetValueOrDefault("type");
++        var objectId = values.GetValueOrDefault("oid");
++        if (portal is null && type is null && objectId is null) return true;
++        if (type is null || !IsDigits(objectId, 20)) return false;
++        switch (source)
++        {
++            case DialSource.HubSpot when IsDigits(portal, 12) && HubSpotTypes.Contains(type):
++            case DialSource.Compass when portal is null && type == "client":
++                crm = new CrmIdentity(portal, type, objectId!);
++                return true;
++            default:
++                return false;
++        }
++    }
++
++    private static bool TryUnixSeconds(string? value, out DateTimeOffset time)
++    {
++        time = default;
++        if (!IsDigits(value, 12) || !long.TryParse(value, out var seconds) || seconds > 253402300799) return false;
++        time = DateTimeOffset.FromUnixTimeSeconds(seconds);
++        return true;
++    }
++
++    private static bool IsDigits(string? value, int maxLength) =>
++        value is { Length: > 0 } && value.Length <= maxLength && value.All(char.IsAsciiDigit);
++
++    // Control characters and bidi overrides could disguise the shown name.
++    private static bool IsUnsafeTextChar(char c) => char.IsControl(c) || c is >= '‪' and <= '‮' or >= '⁦' and <= '⁩' or '‎' or '‏';
++
++    private static string? Decode(string value)
++    {
++        for (var i = 0; i < value.Length; i++)
++            if (value[i] == '%')
++            {
++                if (i + 2 >= value.Length || !Uri.IsHexDigit(value[i + 1]) || !Uri.IsHexDigit(value[i + 2])) return null;
++                i += 2;
++            }
++        try { return Uri.UnescapeDataString(value); }
++        catch (UriFormatException) { return null; }
++    }
++
++    private static DialRequestParseResult Fail(DialRequestError error) => new(null, error);
++}
+diff --git a/src/Sefirah/Utils/ExternalLinkParser.cs b/src/Sefirah/Utils/ExternalLinkParser.cs
+index 4afee92..3c5ba42 100644
+--- a/src/Sefirah/Utils/ExternalLinkParser.cs
++++ b/src/Sefirah/Utils/ExternalLinkParser.cs
+@@ -1,7 +1,13 @@
++using Sefirah.Data.Models;
++
+ namespace Sefirah.Utils;
+ 
+ /// <summary>A tel: or sms: link opened from Windows.</summary>
+-public sealed record ExternalLink(bool IsSms, IReadOnlyList<string> Numbers, string? Body);
++public sealed record ExternalLink(bool IsSms, IReadOnlyList<string> Numbers, string? Body)
++{
++    /// <summary>Set when the call came from a validated sefirah:dial DialRequest v1.</summary>
++    public DialRequestV1? DialRequest { get; init; }
++}
+ 
+ public static class ExternalLinkParser
+ {
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.cs b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+index 8798936..7079ef1 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+@@ -4,6 +4,7 @@ using Sefirah.Data.AppDatabase.Repository;
+ using Sefirah.Data.Models;
+ using Sefirah.Dialogs;
+ using Sefirah.Utils;
++using Windows.System;
+ 
+ namespace Sefirah.ViewModels;
+ 
+@@ -15,6 +16,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+     private readonly IDeviceManager deviceManager = Ioc.Default.GetRequiredService<IDeviceManager>();
+     private readonly CallLogRepository callLogRepository = Ioc.Default.GetRequiredService<CallLogRepository>();
+     private readonly ContactRepository contactRepository = Ioc.Default.GetRequiredService<ContactRepository>();
++    private readonly ContactContextStore contactContextStore = Ioc.Default.GetRequiredService<ContactContextStore>();
+     #endregion
+ 
+     public ObservableCollection<CallLog> CallLogs { get; } = [];
+@@ -49,6 +51,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+     partial void OnPhoneNumberChanged(string oldValue, string newValue)
+     {
+         externalCoordinator?.NumberEdited();
++        UpdateContactContext(newValue);
+         if (string.IsNullOrEmpty(newValue) || ActiveDevice is null)
+         {
+             DialContact = null;
+@@ -283,7 +286,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+     [ObservableProperty]
+     public partial bool CanCancelExternalDial { get; set; }
+ 
+-    public void PrepareExternalDial(string requestId, string number, bool dialImmediately, TimeSpan? queuedFor = null)
++    public void PrepareExternalDial(string requestId, string number, bool dialImmediately, TimeSpan? queuedFor = null, DialRequestV1? dialRequest = null, DateTimeOffset? expiresAt = null)
+     {
+         if (externalCoordinator.IsBusy || manualDialInProgress)
+         {
+@@ -291,7 +294,14 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+             RequestShowDialer();
+             return;
+         }
++        // A request id that was already handled changes nothing: not the number, not the shown context.
++        if (externalCoordinator.HasSeen(requestId))
++        {
++            ShowExternalDialMessage("Tento požadavek už byl zpracován; číslo ani kontakt se nemění a hovor se znovu nevytáčí.");
++            return;
++        }
+         PhoneNumber = number;
++        UpdateContactContext(number);
+         RequestShowDialer();
+         if (dialImmediately && phoneLineService.LineStatus == CallingLineStatus.NotSupported)
+         {
+@@ -301,8 +311,74 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+             return;
+         }
+         displayExternalDialStatus = true;
+-        externalCoordinator.Request(requestId, number, ActiveDevice?.Id,
+-            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer, queuedFor);
++        if (!externalCoordinator.Request(requestId, number, ActiveDevice?.Id,
++            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer, queuedFor, expiresAt))
++        {
++            CanCancelExternalDial = false;
++            DialStatus = "Tento požadavek už byl zpracován; hovor se znovu nevytáčí.";
++            return;
++        }
++        // Context from an accepted request wins over older context for the same number (shown as unverified).
++        if (dialRequest is not null)
++        {
++            contactContextStore.Remember(dialRequest);
++            UpdateContactContext(number);
++        }
++    }
++
++    [ObservableProperty]
++    public partial string ContactContextLabel { get; set; } = string.Empty;
++
++    [ObservableProperty]
++    public partial bool HasContactContext { get; set; }
++
++    [ObservableProperty]
++    public partial bool CanOpenContactInCrm { get; set; }
++
++    [ObservableProperty]
++    public partial bool HasContactContextChoice { get; set; }
++
++    public ObservableCollection<ContactContext> ContactContextCandidates { get; } = [];
++
++    /// <summary>Stored context for a typed number is only offered as a choice; none means number only.</summary>
++    private void UpdateContactContext(string? number)
++    {
++        var current = contactContextStore.Current;
++        if (current is null || !PhoneNumberUtils.IsMatch(current.Number, number))
++        {
++            var resolution = contactContextStore.Resolve(number);
++            ContactContextCandidates.Clear();
++            if (resolution.Match != ContactContextMatch.None)
++                foreach (var candidate in resolution.Candidates) ContactContextCandidates.Add(candidate);
++        }
++        else
++        {
++            ContactContextCandidates.Clear();
++        }
++        ShowContactContext(contactContextStore.Current);
++    }
++
++    public void ChooseContactContext(ContactContext? context)
++    {
++        if (context is null || !contactContextStore.Choose(context)) return;
++        ContactContextCandidates.Clear();
++        ShowContactContext(context);
++    }
++
++    private void ShowContactContext(ContactContext? context)
++    {
++        HasContactContextChoice = ContactContextCandidates.Count > 0;
++        HasContactContext = context is not null;
++        ContactContextLabel = context?.Label ?? string.Empty;
++        CanOpenContactInCrm = context is not null && contactContextStore.GetOpenUrl(context) is not null;
++    }
++
++    /// <summary>Opens the record only through an allowlisted https URL, re-checked at click time.</summary>
++    public async Task OpenContactInCrmAsync()
++    {
++        if (contactContextStore.Current is not { } context || contactContextStore.GetOpenUrl(context) is not { } url) return;
++        try { await Launcher.LaunchUriAsync(url); }
++        catch (Exception ex) { Logger.Warn("Unable to open CRM record", ex); }
+     }
+ 
+     private async void OnExternalDialStatusChanged()
+@@ -346,6 +422,15 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         $"{result.Outcome}: {result.Message}{(result.Code is null ? "" : $" ({result.Code})")}";
+ 
+     public void CancelExternalDial() => externalCoordinator.Cancel();
++
++    public void ShowExternalDialMessage(string message)
++    {
++        if (externalCoordinator.IsBusy || manualDialInProgress) return;
++        displayExternalDialStatus = false;
++        CanCancelExternalDial = false;
++        DialStatus = message;
++        RequestShowDialer();
++    }
+     /// <summary>Asks the page to show the dialer pane (matters in narrow layout).</summary>
+     public void RequestShowDialer()
+     {
+diff --git a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+index c297ee3..ee32053 100644
+--- a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
++++ b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+@@ -154,6 +154,19 @@ public sealed partial class GeneralViewModel : BaseViewModel
+         }
+     }
+ 
++    public bool AcceptCrmDialRequests
++    {
++        get => UserSettingsService.GeneralSettingsService.AcceptCrmDialRequests;
++        set
++        {
++            if (value != UserSettingsService.GeneralSettingsService.AcceptCrmDialRequests)
++            {
++                UserSettingsService.GeneralSettingsService.AcceptCrmDialRequests = value;
++                OnPropertyChanged();
++            }
++        }
++    }
++
+     public bool AutoDialTelLinks
+     {
+         get => UserSettingsService.GeneralSettingsService.AutoDialTelLinks;
+diff --git a/src/Sefirah/Views/CallsPage.xaml b/src/Sefirah/Views/CallsPage.xaml
+index 3265e89..1d10562 100644
+--- a/src/Sefirah/Views/CallsPage.xaml
++++ b/src/Sefirah/Views/CallsPage.xaml
+@@ -201,6 +201,13 @@
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Stretch">
+             <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="12" Spacing="6" Canvas.ZIndex="2">
++                <TextBlock Text="{x:Bind ViewModel.ContactContextLabel, Mode=OneWay}" TextWrapping="Wrap" TextAlignment="Center" FontWeight="SemiBold"
++                    Visibility="{x:Bind ViewModel.HasContactContext, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
++                <ComboBox x:Name="ContactContextChoice" HorizontalAlignment="Center" PlaceholderText="Kontakt z dřívějšího odkazu (neověřeno) – vyberte"
++                    ItemsSource="{x:Bind ViewModel.ContactContextCandidates}" SelectionChanged="ContactContextChoice_SelectionChanged"
++                    Visibility="{x:Bind ViewModel.HasContactContextChoice, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
++                <Button Content="Otevřít v CRM" HorizontalAlignment="Center" Click="OpenContactInCrm_Click"
++                    Visibility="{x:Bind ViewModel.CanOpenContactInCrm, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                 <TextBlock Text="{x:Bind ViewModel.DialStatus, Mode=OneWay}" TextWrapping="Wrap" TextAlignment="Center" />
+                 <Button Content="Cancel waiting call" HorizontalAlignment="Center" Click="CancelExternalDial_Click"
+                     Visibility="{x:Bind ViewModel.CanCancelExternalDial, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
+diff --git a/src/Sefirah/Views/CallsPage.xaml.cs b/src/Sefirah/Views/CallsPage.xaml.cs
+index a9916f3..f5c0ad1 100644
+--- a/src/Sefirah/Views/CallsPage.xaml.cs
++++ b/src/Sefirah/Views/CallsPage.xaml.cs
+@@ -2,6 +2,7 @@ using CommunityToolkit.WinUI;
+ using Microsoft.UI.Input;
+ using Microsoft.UI.Xaml.Input;
+ using Sefirah.Data.Models;
++using Sefirah.Services;
+ using Sefirah.Utils;
+ using Sefirah.ViewModels;
+ using Windows.System;
+@@ -296,6 +297,8 @@ public sealed partial class CallsPage : Page
+     }
+ 
+     private void CancelExternalDial_Click(object sender, RoutedEventArgs e) => ViewModel.CancelExternalDial();
++    private async void OpenContactInCrm_Click(object sender, RoutedEventArgs e) => await ViewModel.OpenContactInCrmAsync();
++    private void ContactContextChoice_SelectionChanged(object sender, SelectionChangedEventArgs e) => ViewModel.ChooseContactContext(ContactContextChoice.SelectedItem as ContactContext);
+ 
+     private async void DialButton_Click(object sender, RoutedEventArgs e)
+     {
+diff --git a/src/Sefirah/Views/Settings/GeneralPage.xaml b/src/Sefirah/Views/Settings/GeneralPage.xaml
+index 2a77e3a..eaae3ab 100644
+--- a/src/Sefirah/Views/Settings/GeneralPage.xaml
++++ b/src/Sefirah/Views/Settings/GeneralPage.xaml
+@@ -69,6 +69,14 @@
+                     <ToggleSwitch IsOn="{x:Bind ViewModel.AutoDialTelLinks, Mode=TwoWay}" />
+                 </wuc:SettingsCard>
+ 
++                <!--  sefirah:dial requests from HubSpot/Compass -->
++                <wuc:SettingsCard Description="Přijímat odkazy sefirah:dial s kontextem kontaktu (HubSpot, Compass). Odkaz může otevřít jakákoli stránka; vypnuto = takové odkazy se odmítnou." Header="Volání z CRM (sefirah:dial)">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE717;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <ToggleSwitch IsOn="{x:Bind ViewModel.AcceptCrmDialRequests, Mode=TwoWay}" />
++                </wuc:SettingsCard>
++
+                 <!--  Call history export -->
+                 <wuc:SettingsCard Description="{x:Bind ViewModel.CallLogExportFolder}" Header="Export call history (call-log.json / .csv)">
+                     <wuc:SettingsCard.HeaderIcon>

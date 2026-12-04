@@ -64,6 +64,8 @@ public static class DialRequestParser
             "compass" => DialSource.Compass,
             "tel" => DialSource.Tel,
             "other" => DialSource.Other,
+            "apollo" => DialSource.Apollo,
+            "lusha" => DialSource.Lusha,
             _ => null
         };
         if (source is null) return Fail(DialRequestError.UnknownSource);

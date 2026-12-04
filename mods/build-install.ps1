@@ -1,6 +1,8 @@
 # Builds Sefirah (Windows, x64, Release) and installs it as a sideloaded app over the current one.
 # Keeps the app identity (shrimqy.Seki-PhoneLink), so pairing and data survive. Needs Developer Mode.
 # Usage: .\mods\build-install.ps1            (closes the running Sefirah, bumps the install version)
+#        .\mods\build-install.ps1 -BuildOnly (only builds; nothing is closed, copied or installed)
+param([switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $installDir = 'C:\Users\s.grolik\Apps\Sefirah'
@@ -26,6 +28,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $out = "$repo\src\Sefirah\bin\x64\Release\net10.0-windows10.0.26100\win-x64"
+if ($BuildOnly) { Write-Host "Build only, nothing installed. Output: $out" -ForegroundColor Green; return }
 
 Get-Process | Where-Object { $_.Path -like "$installDir\*" } | ForEach-Object { Stop-Process -Id $_.Id -Confirm:$false }
 Start-Sleep -Seconds 2

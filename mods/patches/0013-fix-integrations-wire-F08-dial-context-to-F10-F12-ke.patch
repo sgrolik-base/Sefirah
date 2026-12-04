@@ -1,0 +1,537 @@
+From 2b0f8047472c35803c7cc8163ec2c40761018ac2 Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:17:15 +0100
+Subject: [PATCH 13/15] fix(integrations): wire F08 dial context to F10/F12,
+ keep corrupt Google ledger, outbox/retention review fixes
+
+Mod export: b3dddb1 (docs only) + 4cbc2c0 on feat/sales-integrations.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Data/Contracts/IGeneralSettingsService.cs |  2 +-
+ src/Sefirah/Dialogs/CallWriteDialog.cs        | 22 ++++-
+ src/Sefirah/Services/ContactContextStore.cs   | 10 +++
+ .../Services/Integrations/CallOutbox.cs       |  8 +-
+ .../Services/Integrations/CallWriteService.cs |  4 +
+ .../Integrations/DialContextAdapter.cs        | 90 +++++++++++++++++++
+ .../GoogleContactsServices.Platform.cs        | 40 +--------
+ .../GoogleContacts/JsonContactLedgerFile.cs   | 66 ++++++++++++++
+ .../HubSpot/HubSpotContactLookup.cs           | 48 ++++++++++
+ .../CallsPageViewModel.GoogleContacts.cs      | 22 ++++-
+ src/Sefirah/ViewModels/CallsPageViewModel.cs  |  6 +-
+ src/Sefirah/Views/Settings/GeneralPage.xaml   |  2 +-
+ 12 files changed, 269 insertions(+), 51 deletions(-)
+ create mode 100644 src/Sefirah/Services/Integrations/DialContextAdapter.cs
+ create mode 100644 src/Sefirah/Services/Integrations/GoogleContacts/JsonContactLedgerFile.cs
+
+diff --git a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+index 266a759..a82c4f3 100644
+--- a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
++++ b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+@@ -35,7 +35,7 @@ public interface IGeneralSettingsService : IBaseSettingsService, INotifyProperty
+     bool ExportCallLog { get; set; }
+ 
+     /// <summary>
+-    /// Gets or sets how many days of call history the export and finished outbox entries keep. 0 = keep (no purge).
++    /// Gets or sets how many days of call history the export and finished (Done/Failed) outbox entries keep. 0 = keep (no purge).
+     /// </summary>
+     int CallLogRetentionDays { get; set; }
+ 
+diff --git a/src/Sefirah/Dialogs/CallWriteDialog.cs b/src/Sefirah/Dialogs/CallWriteDialog.cs
+index 36454d9..a9a7834 100644
+--- a/src/Sefirah/Dialogs/CallWriteDialog.cs
++++ b/src/Sefirah/Dialogs/CallWriteDialog.cs
+@@ -56,7 +56,8 @@ public sealed partial class CallWriteDialog : ContentDialog
+         details.Children.Add(new TextBlock { Text = "Začátek: " + ev.StartUtc.ToLocalTime().ToString("d. M. yyyy H:mm", CultureInfo.InvariantCulture) });
+         details.Children.Add(new TextBlock { Text = $"Délka: {ev.DurationSeconds} s · technický stav telefonu: {ev.TechnicalState}" });
+ 
+-        targetBox.ItemsSource = draft.Candidates.Select(t => $"{t.DisplayName} · {TypeName(t.ObjectType)} {t.ObjectId}").ToList();
++        targetBox.ItemsSource = draft.Candidates
++            .Select(t => $"{t.DisplayName} · {TypeName(t.ObjectType)} {t.ObjectId}{(t == draft.DialContext ? " · z odkazu (neověřeno)" : "")}").ToList();
+         targetBox.SelectedIndex = draft.SelectedTarget is { } selected ? IndexOf(draft.Candidates, selected) : -1;
+         targetBox.PlaceholderText = draft.Candidates.Count == 0 ? "Žádný záznam nenalezen" : "Vyberte záznam";
+         outcomeBox.ItemsSource = Outcomes.Select(CallBusinessOutcomeText.ToCzech).ToList();
+@@ -139,12 +140,27 @@ public sealed partial class CallWriteDialog : ContentDialog
+         }
+ 
+         IReadOnlyList<CrmTarget> matches = [];
++        CrmTarget? dialRecord = null;
+         string? lookupError = null;
+         if (!storeUnreadable && (existing is null || reconfirm) && sink.State == HubSpotConnectionState.Ready)
+         {
+             try
+             {
+-                matches = await Ioc.Default.GetRequiredService<HubSpotContactLookup>().FindByPhoneAsync(ev.Number, CancellationToken.None);
++                var lookup = Ioc.Default.GetRequiredService<HubSpotContactLookup>();
++                matches = await lookup.FindByPhoneAsync(ev.Number, CancellationToken.None);
++                // F08: the record named by the dial link (unauthenticated) is a candidate only after a read-only GET in the configured portal.
++                var contexts = Ioc.Default.GetRequiredService<Sefirah.Services.ContactContextStore>().FindByNumber(ev.Number);
++                if (DialContextAdapter.HubSpotRecordFor(contexts) is { } record)
++                {
++                    try
++                    {
++                        dialRecord = await lookup.GetRecordAsync(record.PortalId, record.Type, record.ObjectId, CancellationToken.None);
++                    }
++                    catch (Exception ex) when (ex is HubSpotRequestException or HttpRequestException or OperationCanceledException or JsonException)
++                    {
++                        dialRecord = null; // e.g. missing scope for companies/deals: the link record is simply not offered
++                    }
++                }
+             }
+             catch (HubSpotRequestException ex)
+             {
+@@ -162,7 +178,7 @@ public sealed partial class CallWriteDialog : ContentDialog
+ 
+         var name = callLog.CallContact.DisplayName;
+         var phoneName = string.IsNullOrWhiteSpace(name) || name == callLog.CallContact.Address ? null : name;
+-        return new CallWriteDialog(CallWriteDraft.Create(ev, matches), phoneName, existing, reconfirm, storeUnreadable, lookupError, service, sink);
++        return new CallWriteDialog(DialContextAdapter.CreateDraft(ev, matches, dialRecord), phoneName, existing, reconfirm, storeUnreadable, lookupError, service, sink);
+     }
+ 
+     private async void OnPrimaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+diff --git a/src/Sefirah/Services/ContactContextStore.cs b/src/Sefirah/Services/ContactContextStore.cs
+index 03ad791..31ae3ec 100644
+--- a/src/Sefirah/Services/ContactContextStore.cs
++++ b/src/Sefirah/Services/ContactContextStore.cs
+@@ -66,6 +66,16 @@ public sealed class ContactContextStore(TimeProvider clock)
+         }
+     }
+ 
++    /// <summary>Stored contexts for a number, read-only: unlike <see cref="Resolve"/> it leaves <see cref="Current"/> as it is (post-call draft).</summary>
++    public IReadOnlyList<ContactContext> FindByNumber(string? number)
++    {
++        lock (gate)
++        {
++            Prune();
++            return string.IsNullOrWhiteSpace(number) ? [] : entries.Select(e => e.Context).Where(c => PhoneNumberUtils.IsMatch(c.Number, number)).ToList();
++        }
++    }
++
+     public bool Choose(ContactContext context)
+     {
+         lock (gate)
+diff --git a/src/Sefirah/Services/Integrations/CallOutbox.cs b/src/Sefirah/Services/Integrations/CallOutbox.cs
+index 35a04d7..e6d7b66 100644
+--- a/src/Sefirah/Services/Integrations/CallOutbox.cs
++++ b/src/Sefirah/Services/Integrations/CallOutbox.cs
+@@ -198,8 +198,10 @@ public sealed class CallOutbox
+     }
+ 
+     /// <summary>
+-    /// Removes Done entries whose call started and which were last updated before now - <paramref name="retentionDays"/>,
+-    /// and <c>.bad</c> copies older than that. The cutoff is remembered, so a purged call that is imported again returns
++    /// Removes Done and Failed entries whose call started and which were last updated before now - <paramref name="retentionDays"/>,
++    /// and <c>.bad</c> copies older than that. Failed is final (definitively rejected, never retried automatically), so it follows
++    /// the retention like Done. Pending, InFlight and Unknown entries are kept on purpose until they are sent or reconciled:
++    /// dropping an uncertain write could lose it or, after a re-import, duplicate it. The cutoff is remembered, so a purged call that is imported again returns
+     /// <see cref="EnqueueResult.Expired"/> instead of being sent again. 0 or an unsupported value (see
+     /// <see cref="ExportRetention.Normalize"/>) keeps everything.
+     /// </summary>
+@@ -217,7 +219,7 @@ public sealed class CallOutbox
+             if (purgedBeforeUtc is null || cutoff > purgedBeforeUtc)
+                 purgedBeforeUtc = cutoff;
+             var expired = entries
+-                .Where(e => e.Value.State == OutboxState.Done && e.Value.UpdatedUtc < cutoff && e.Value.Event.StartUtc < cutoff)
++                .Where(e => e.Value.State is OutboxState.Done or OutboxState.Failed && e.Value.UpdatedUtc < cutoff && e.Value.Event.StartUtc < cutoff)
+                 .Select(e => e.Key)
+                 .ToList();
+             foreach (var key in expired)
+diff --git a/src/Sefirah/Services/Integrations/CallWriteService.cs b/src/Sefirah/Services/Integrations/CallWriteService.cs
+index d9d8f1e..09a8aea 100644
+--- a/src/Sefirah/Services/Integrations/CallWriteService.cs
++++ b/src/Sefirah/Services/Integrations/CallWriteService.cs
+@@ -45,6 +45,10 @@ public sealed class CallWriteService(CallOutbox outbox, CallWriteStore store, IC
+         if (existing is null || reconfirm)
+             await outbox.RequeueFailedAsync(key).ConfigureAwait(false); // a fresh confirmation for a definitively rejected entry
+         await outbox.ProcessAsync(sink, cancellationToken).ConfigureAwait(false);
++        // An entry that started Unknown (e.g. after a corrupted outbox file) is only reconciled in the first pass. NotFound means
++        // the sink definitely has no record, so the user's one confirm may finish the send now instead of needing a second click.
++        if (GetOutboxEntry(key) is { State: OutboxState.Pending, LastError: nameof(SinkOutcome.NotFound) })
++            await outbox.ProcessAsync(sink, cancellationToken).ConfigureAwait(false);
+         return GetEffectiveState(key);
+     }
+ 
+diff --git a/src/Sefirah/Services/Integrations/DialContextAdapter.cs b/src/Sefirah/Services/Integrations/DialContextAdapter.cs
+new file mode 100644
+index 0000000..a1f6b30
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/DialContextAdapter.cs
+@@ -0,0 +1,90 @@
++using Sefirah.Data.Models;
++using Sefirah.Utils;
++using DialContext = Sefirah.Services.ContactContext;
++using Google = Sefirah.Services.Integrations.GoogleContacts;
++
++namespace Sefirah.Services.Integrations;
++
++/// <summary>
++/// The one mapping from the F08 dial context (a parsed DialRequest v1, unauthenticated: any page can build the link) to the
++/// F12 Google Contacts context and the F10 HubSpot association target. Nothing here trusts the link: the Google draft still
++/// needs the user's confirmation, and a HubSpot record from the link becomes a candidate only after a read-only check in the
++/// configured portal (<see cref="HubSpot.HubSpotContactLookup.GetRecordAsync"/>).
++/// </summary>
++public static class DialContextAdapter
++{
++    /// <summary>HubSpot object type of a DialRequest (<c>0-1</c>/<c>contact</c>, <c>0-2</c>/<c>company</c>, <c>0-3</c>/<c>deal</c>).</summary>
++    public static bool TryParseHubSpotType(string? type, out CrmObjectType objectType)
++    {
++        switch (type)
++        {
++            case "0-1" or "contact": objectType = CrmObjectType.Contact; return true;
++            case "0-2" or "company": objectType = CrmObjectType.Company; return true;
++            case "0-3" or "deal": objectType = CrmObjectType.Deal; return true;
++            default: objectType = default; return false;
++        }
++    }
++
++    /// <summary>
++    /// Google Contacts context for a dial, or null when there is nothing to save: no context, no name in the link (the CRM
++    /// extension deliberately sends none) or no CRM source (tel: links). Company is not part of DialRequest v1.
++    /// </summary>
++    public static Google.ContactContext? ToGoogleContact(DialContext? context)
++    {
++        if (context is null || string.IsNullOrWhiteSpace(context.DisplayName))
++            return null;
++        var system = context.Source switch
++        {
++            DialSource.HubSpot => "hubspot",
++            DialSource.Compass => "compass",
++            _ => null
++        };
++        if (system is null)
++            return null;
++
++        Google.CrmIdentity? crm = null;
++        if (context.Crm is { } c)
++        {
++            var type = context.Source == DialSource.HubSpot && TryParseHubSpotType(c.ObjectType, out var parsed)
++                ? parsed.ToString().ToLowerInvariant()
++                : c.ObjectType;
++            crm = new Google.CrmIdentity(system, c.PortalId ?? string.Empty, type, c.ObjectId);
++        }
++        var url = context.ReturnUrl is not null && DialRequestParser.IsAllowedReturnUrl(context.ReturnUrl, context.Source, context.Crm)
++            ? context.ReturnUrl.ToString()
++            : null;
++        return new Google.ContactContext(context.Number, context.DisplayName.Trim(), null, system, crm, url);
++    }
++
++    /// <summary>
++    /// The HubSpot record named by the stored dial contexts of a number, when exactly one distinct record is named; otherwise null
++    /// (several records: the user picks from the phone matches).
++    /// </summary>
++    public static (string PortalId, CrmObjectType Type, string ObjectId)? HubSpotRecordFor(IReadOnlyList<DialContext> contexts)
++    {
++        var records = new List<(string, CrmObjectType, string)>();
++        foreach (var context in contexts)
++        {
++            if (context.Source != DialSource.HubSpot || context.Crm is not { PortalId: { Length: > 0 } portal } crm || !TryParseHubSpotType(crm.ObjectType, out var type))
++                continue;
++            var record = (portal, type, crm.ObjectId);
++            if (!records.Contains(record))
++                records.Add(record);
++        }
++        return records.Count == 1 ? records[0] : null;
++    }
++
++    /// <summary>
++    /// Post-call draft with the verified link record as the preselected dial context (shown as "z odkazu"); the same record found
++    /// by phone is not listed twice. Without a verified record the draft is built from the phone matches only.
++    /// </summary>
++    public static CallWriteDraft CreateDraft(CallEvent callEvent, IReadOnlyList<CrmTarget> phoneMatches, CrmTarget? verifiedDialRecord)
++    {
++        if (verifiedDialRecord is null)
++            return CallWriteDraft.Create(callEvent, phoneMatches);
++        var others = phoneMatches
++            .Where(m => !(m.PortalId == verifiedDialRecord.PortalId && m.ObjectType == verifiedDialRecord.ObjectType && m.ObjectId == verifiedDialRecord.ObjectId))
++            .ToList();
++        return CallWriteDraft.Create(callEvent, others, verifiedDialRecord);
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsServices.Platform.cs b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsServices.Platform.cs
+index 78ffa00..f10ed83 100644
+--- a/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsServices.Platform.cs
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsServices.Platform.cs
+@@ -13,7 +13,7 @@ public static class GoogleContactsServiceCollectionExtensions
+         .AddSingleton<ISecretStore, UnavailableSecretStore>()
+ #endif
+         .AddSingleton<IGoogleHttp, HttpClientGoogleHttp>()
+-        .AddSingleton<IContactLedgerStore, FileContactLedgerStore>()
++        .AddSingleton<IContactLedgerStore>(_ => new JsonContactLedgerFile(Path.Combine(ApplicationData.Current.LocalFolder.Path, "google-contacts-ledger.json")))
+         .AddSingleton<IAuthorizationCodeReceiver, LoopbackAuthorizationReceiver>()
+         .AddSingleton<IBrowserLauncher, SystemBrowserLauncher>()
+         .AddSingleton(sp => new GoogleOAuthClient(
+@@ -66,41 +66,3 @@ public sealed class SystemBrowserLauncher : IBrowserLauncher
+ {
+     public async Task<bool> OpenAsync(Uri uri) => await Windows.System.Launcher.LaunchUriAsync(uri);
+ }
+-
+-/// <summary>
+-/// Ledger of contacts this app created (hashed identity keys + resourceNames), in the app's local folder.
+-/// I/O errors (locked/quarantined file) propagate; the service maps them to Unavailable/Failed and never creates without the ledger.
+-/// </summary>
+-public sealed class FileContactLedgerStore : IContactLedgerStore
+-{
+-    private static string FilePath => Path.Combine(ApplicationData.Current.LocalFolder.Path, "google-contacts-ledger.json");
+-    private readonly object sync = new();
+-
+-    public IReadOnlyList<ContactLedgerEntry> Load()
+-    {
+-        lock (sync)
+-        {
+-            try
+-            {
+-                return File.Exists(FilePath)
+-                    ? JsonSerializer.Deserialize(File.ReadAllText(FilePath), ContactLedgerJsonContext.Default.ListContactLedgerEntry) ?? []
+-                    : [];
+-            }
+-            catch (JsonException) { return []; }
+-        }
+-    }
+-
+-    public void Save(IReadOnlyList<ContactLedgerEntry> entries)
+-    {
+-        lock (sync)
+-        {
+-            var temp = FilePath + ".tmp";
+-            File.WriteAllText(temp, JsonSerializer.Serialize(entries.ToList(), ContactLedgerJsonContext.Default.ListContactLedgerEntry));
+-            File.Move(temp, FilePath, overwrite: true);
+-        }
+-    }
+-}
+-
+-/// <summary>Source-generated (trim-safe) serializer for the ledger file.</summary>
+-[System.Text.Json.Serialization.JsonSerializable(typeof(List<ContactLedgerEntry>))]
+-internal sealed partial class ContactLedgerJsonContext : System.Text.Json.Serialization.JsonSerializerContext;
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/JsonContactLedgerFile.cs b/src/Sefirah/Services/Integrations/GoogleContacts/JsonContactLedgerFile.cs
+new file mode 100644
+index 0000000..89e6c9a
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/JsonContactLedgerFile.cs
+@@ -0,0 +1,66 @@
++using System.Globalization;
++using System.Text.Json;
++
++namespace Sefirah.Services.Integrations.GoogleContacts;
++
++/// <summary>
++/// The ledger file could not be parsed. The file is left untouched and a <c>.bad</c> copy is kept; nothing is created or undone
++/// until a person checks Google Contacts and removes or repairs the file (an empty ledger would allow a duplicate create).
++/// </summary>
++public sealed class ContactLedgerCorruptException(string backupPath)
++    : IOException("Google Contacts ledger file is corrupt; it was not overwritten.")
++{
++    public string BackupPath { get; } = backupPath;
++}
++
++/// <summary>
++/// Ledger of contacts this app created (hashed identity keys + resourceNames) as a JSON file. Same policy as the call outbox and
++/// call-writes store: I/O errors propagate, and a corrupt file is never read as empty or overwritten (see
++/// <see cref="ContactLedgerCorruptException"/>). The service maps both to Unavailable/Failed "LEDGER" and creates nothing.
++/// </summary>
++public sealed class JsonContactLedgerFile(string filePath, TimeProvider? timeProvider = null) : IContactLedgerStore
++{
++    private readonly TimeProvider time = timeProvider ?? TimeProvider.System;
++    private readonly object sync = new();
++    private string? backupPath;
++
++    public IReadOnlyList<ContactLedgerEntry> Load()
++    {
++        lock (sync)
++        {
++            if (!File.Exists(filePath))
++                return [];
++            var text = File.ReadAllText(filePath);
++            try
++            {
++                return JsonSerializer.Deserialize(text, ContactLedgerJsonContext.Default.ListContactLedgerEntry)
++                    ?? throw new JsonException("Ledger file holds no list.");
++            }
++            catch (Exception ex) when (ex is JsonException or NotSupportedException)
++            {
++                if (backupPath is null)
++                {
++                    var backup = $"{filePath}.{time.GetUtcNow().ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)}.bad";
++                    File.Copy(filePath, backup, overwrite: true);
++                    backupPath = backup;
++                }
++                throw new ContactLedgerCorruptException(backupPath);
++            }
++        }
++    }
++
++    public void Save(IReadOnlyList<ContactLedgerEntry> entries)
++    {
++        lock (sync)
++        {
++            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
++            var temp = filePath + ".tmp";
++            File.WriteAllText(temp, JsonSerializer.Serialize(entries.ToList(), ContactLedgerJsonContext.Default.ListContactLedgerEntry));
++            File.Move(temp, filePath, overwrite: true);
++        }
++    }
++}
++
++/// <summary>Source-generated (trim-safe) serializer for the ledger file.</summary>
++[System.Text.Json.Serialization.JsonSerializable(typeof(List<ContactLedgerEntry>))]
++internal sealed partial class ContactLedgerJsonContext : System.Text.Json.Serialization.JsonSerializerContext;
+diff --git a/src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs b/src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs
+index 6d4515f..f622500 100644
+--- a/src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs
++++ b/src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs
+@@ -57,6 +57,54 @@ public sealed class HubSpotContactLookup(IHubSpotHttp http, IHubSpotCredentialSt
+         return targets;
+     }
+ 
++    /// <summary>
++    /// Read-only check of a record named by an (unauthenticated) dial link: GET /crm/v3/objects/{type}/{id} in the configured portal.
++    /// Returns null when HubSpot is not configured, the portal differs (no request is sent) or the record does not exist (404).
++    /// The display name comes from HubSpot, never from the link.
++    /// </summary>
++    public async Task<CrmTarget?> GetRecordAsync(string portalId, CrmObjectType type, string objectId, CancellationToken cancellationToken)
++    {
++        var credential = credentials.Get();
++        if (credential is null || string.IsNullOrWhiteSpace(objectId) || !objectId.All(char.IsAsciiDigit) || portalId != credential.PortalId)
++            return null;
++
++        var (collection, properties, label) = type switch
++        {
++            CrmObjectType.Contact => ("contacts", "firstname,lastname,company", "Kontakt"),
++            CrmObjectType.Company => ("companies", "name", "Firma"),
++            _ => ("deals", "dealname", "Obchod")
++        };
++        var response = await http.SendAsync(HttpMethod.Get, $"/crm/v3/objects/{collection}/{objectId}?properties={properties}", null, credential.AccessToken, cancellationToken).ConfigureAwait(false);
++        if (response.StatusCode == 404)
++            return null;
++        if (response.StatusCode is < 200 or >= 300)
++            throw new HubSpotRequestException(response.StatusCode);
++
++        using var doc = JsonDocument.Parse(response.Body);
++        if (!doc.RootElement.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.String || idElement.GetString() != objectId)
++            return null;
++        doc.RootElement.TryGetProperty("properties", out var props);
++        var name = type switch
++        {
++            CrmObjectType.Contact => ContactDisplay(props),
++            CrmObjectType.Company => Read(props, "name"),
++            _ => Read(props, "dealname")
++        };
++        return new CrmTarget(credential.PortalId, type, objectId, name.Length > 0 ? name : $"{label} {objectId}");
++    }
++
++    private static string ContactDisplay(JsonElement props)
++    {
++        var name = $"{Read(props, "firstname")} {Read(props, "lastname")}".Trim();
++        var company = Read(props, "company");
++        return (name, company) switch
++        {
++            ({ Length: > 0 }, { Length: > 0 }) => $"{name} ({company})",
++            ({ Length: > 0 }, _) => name,
++            _ => company
++        };
++    }
++
+     private static string Read(JsonElement props, string name) =>
+         props.ValueKind == JsonValueKind.Object && props.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+             ? value.GetString()!.Trim()
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.GoogleContacts.cs b/src/Sefirah/ViewModels/CallsPageViewModel.GoogleContacts.cs
+index 63320a3..025cbbf 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.GoogleContacts.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.GoogleContacts.cs
+@@ -1,3 +1,4 @@
++using Sefirah.Services.Integrations;
+ using Sefirah.Services.Integrations.GoogleContacts;
+ 
+ namespace Sefirah.ViewModels;
+@@ -14,9 +15,9 @@ public sealed partial class CallsPageViewModel
+     public partial string GoogleContactStatus { get; set; } = string.Empty;
+ 
+     /// <summary>
+-    /// Integration seam for the CRM dial context (F08): set when a dial came from HubSpot/Compass/… with name and company.
+-    /// Every new dial (manual or external) clears the previous context first, so call this after <see cref="PrepareExternalDial"/>.
+-    /// A number typed by hand has no context, so the save action stays hidden for it.
++    /// The CRM dial context (F08) reaches F12 here: set from the context the dialer shows for the dialed number (an accepted
++    /// DialRequest or the user's choice), mapped by <see cref="DialContextAdapter.ToGoogleContact"/>. A number typed by hand
++    /// without such a context, or a link without a name, has none, so the save action stays hidden for it.
+     /// </summary>
+     public void SetDialContactContext(ContactContext? context)
+     {
+@@ -37,6 +38,16 @@ public sealed partial class CallsPageViewModel
+         SetDialContactContext(null);
+     }
+ 
++    /// <summary>Google context only for the dial context the dialer currently shows for <paramref name="number"/>; otherwise cleared.</summary>
++    private void RefreshDialContactContext(string? number)
++    {
++        var google = contactContextStore.Current is { } current && Sefirah.Utils.PhoneNumberUtils.IsMatch(current.Number, number)
++            ? DialContextAdapter.ToGoogleContact(current)
++            : null;
++        if (google is null) ClearDialContactContext();
++        else SetDialContactContext(google);
++    }
++
+     public bool CanSaveToGoogleContacts => dialContactContext is not null && ContactsDirectory.IsEnabled && ContactsDirectory.IsConnected;
+ 
+     [RelayCommand]
+@@ -109,6 +120,11 @@ public sealed partial class CallsPageViewModel
+         Row("Odkaz na zdroj (bez parametrů)", draft.SourceUrl);
+         Row("CRM záznam", draft.Crm?.Key);
+         panel.Children.Add(new TextBlock
++        {
++            Text = "Jméno a CRM záznam pocházejí z odkazu, přes který se volalo, a nejsou ověřené. Před uložením je zkontrolujte.",
++            TextWrapping = TextWrapping.Wrap,
++        });
++        panel.Children.Add(new TextBlock
+         {
+             Text = $"Pro dohledání se ke kontaktu přidá interní pole „{GooglePeopleContactsService.DraftKeyField}“ s náhodným ID.",
+             TextWrapping = TextWrapping.Wrap,
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.cs b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+index 16d6f74..9c74ef6 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+@@ -359,6 +359,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         {
+             contactContextStore.Remember(dialRequest);
+             UpdateContactContext(number);
++            RefreshDialContactContext(number);
+         }
+     }
+ 
+@@ -399,6 +400,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         if (context is null || !contactContextStore.Choose(context)) return;
+         ContactContextCandidates.Clear();
+         ShowContactContext(context);
++        RefreshDialContactContext(PhoneNumber);
+     }
+ 
+     private void ShowContactContext(ContactContext? context)
+@@ -510,7 +512,6 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+             return;
+         }
+         manualDialInProgress = true;
+-        ClearDialContactContext();
+         displayExternalDialStatus = false;
+         CanCancelExternalDial = false;
+         if (fromHistory)
+@@ -518,6 +519,9 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+             ClearDialContactVisual();
+             PhoneNumber = number;
+         }
++        // A new dial: the previous person's Google context is dropped unless the dialer shows a context for this number
++        // (e.g. a prefilled DialRequest dialed with the Dial button).
++        RefreshDialContactContext(number);
+         try { DialStatus = FormatDialResult(await phoneLineService.DialAsync(number)); }
+         catch (Exception ex) { DialStatus = $"ApiError: Phone API failed. ({ex.HResult:X8})"; }
+         finally { manualDialInProgress = false; }
+diff --git a/src/Sefirah/Views/Settings/GeneralPage.xaml b/src/Sefirah/Views/Settings/GeneralPage.xaml
+index e76d4f2..de5835c 100644
+--- a/src/Sefirah/Views/Settings/GeneralPage.xaml
++++ b/src/Sefirah/Views/Settings/GeneralPage.xaml
+@@ -115,7 +115,7 @@
+                 </wuc:SettingsCard>
+ 
+                 <!--  Call history export retention -->
+-                <wuc:SettingsCard Description="Applied at the next call history update. Older calls are left out of each new export; export files are deleted when the export is off or not rewritten within the limit; finished outbox entries are removed. The app's call history is not touched." Header="Call history export retention">
++                <wuc:SettingsCard Description="Applied at the next call history update. Older calls are left out of each new export; export files are deleted when the export is off or not rewritten within the limit; finished or rejected outbox entries are removed (writes with an uncertain result are kept until checked). The app's call history is not touched." Header="Call history export retention">
+                     <wuc:SettingsCard.HeaderIcon>
+                         <FontIcon Glyph="&#xE74D;" />
+                     </wuc:SettingsCard.HeaderIcon>

@@ -27,5 +27,6 @@
     <Compile Include="../../src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs" Link="HubSpotContactLookup.cs" />
     <Compile Include="../../src/Sefirah/Services/Integrations/HubSpot/HubSpotAccountVerifier.cs" Link="HubSpotAccountVerifier.cs" />
     <Compile Include="../../src/Sefirah/Services/Integrations/DialContextAdapter.cs" Link="DialContextAdapter.cs" />
+    <Compile Include="../../src/Sefirah/Services/Integrations/Compass/*.cs" LinkBase="Compass" />
   </ItemGroup>
 </Project>

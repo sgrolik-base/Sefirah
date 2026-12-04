@@ -56,6 +56,8 @@ static class IntegrationReviewChecks
         var tel = DialRequestParser.Parse("sefirah:dial?v=1&id=req-0002-abcd&n=%2B420000000103&src=tel&ts=1800000000&exp=1800000120&name=X", LinkNow).Request!;
         check("f08->f12: tel link (no CRM source) offers no Google save", DialContextAdapter.ToGoogleContact(store.Remember(tel)) is null);
         check("f08->f12: no context, no Google save", DialContextAdapter.ToGoogleContact(null) is null);
+        var lusha = DialRequestParser.Parse("sefirah:dial?v=1&id=req-0003-abcd&n=%2B420000000104&src=lusha&ts=1800000000&exp=1800000120&name=Jana%20Test", LinkNow).Request!;
+        check("f14: Lusha/Apollo page context offers no Google save (not mapped)", DialContextAdapter.ToGoogleContact(new ContactContextStore(new ManualClock()).Remember(lusha)) is null);
 
         // F10: the CRM record of the link is only a candidate after a read-only check in the configured portal.
         var found = store.FindByNumber("+420 000 000 101");

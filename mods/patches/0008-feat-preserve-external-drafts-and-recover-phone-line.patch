@@ -1,0 +1,700 @@
+From 0324c945169e5cda54ef599a36548db59df91d85 Mon Sep 17 00:00:00 2001
+From: sgrolik-base <s.grolik@baselinker.com>
+Date: Wed, 2 Dec 2026 11:57:49 +0100
+Subject: [PATCH 08/15] feat: preserve external drafts and recover phone-line
+ watcher
+
+---
+ src/Sefirah/App.xaml.cs                       | 148 +++++++++++++++---
+ .../Windows/Calling/PhoneLineService.cs       |  90 +++++++----
+ .../Windows/Calling/WatcherRecovery.cs        |  99 ++++++++++++
+ .../Services/ExternalDialCoordinator.cs       |   9 +-
+ .../Services/PendingExternalActivation.cs     |  59 ++++++-
+ src/Sefirah/ViewModels/CallsPageViewModel.cs  |   5 +-
+ src/Sefirah/Views/MainPage.xaml               |   5 +-
+ src/Sefirah/Views/MainPage.xaml.cs            |   5 +
+ 8 files changed, 349 insertions(+), 71 deletions(-)
+ create mode 100644 src/Sefirah/Platforms/Windows/Calling/WatcherRecovery.cs
+
+diff --git a/src/Sefirah/App.xaml.cs b/src/Sefirah/App.xaml.cs
+index 81f88b1..52569cd 100644
+--- a/src/Sefirah/App.xaml.cs
++++ b/src/Sefirah/App.xaml.cs
+@@ -188,21 +188,18 @@ public partial class App : Application
+         var link = ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString);
+         if (link is not null)
+         {
+-            PendingExternalLink.Replace(link, false);
+-            TryApplyPendingExternalLink();
++            QueueExternalLink(link, false);
+             return;
+         }
+ 
+         if (protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase))
+         {
+-            PendingExternalLink.Replace(null, true);
+-            TryApplyPendingExternalLink();
++            QueueExternalLink(null, true);
+             return;
+         }
+         if (protocolArgs.Uri.Scheme.Equals("sms", StringComparison.OrdinalIgnoreCase) || protocolArgs.Uri.Scheme.Equals("smsto", StringComparison.OrdinalIgnoreCase))
+         {
+-            PendingExternalLink.Replace(null, true);
+-            TryApplyPendingExternalLink();
++            QueueExternalLink(null, true);
+             return;
+         }
+         if (!ExternalLinkParser.IsMirroringUri(protocolArgs.Uri)) return;
+@@ -244,32 +241,135 @@ public partial class App : Application
+ 
+ #endif
+ 
+-    /// <summary>tel:/sms: link waiting until the main page exists. Kept in memory only.</summary>
+     private static readonly PendingExternalActivation PendingExternalLink = new();
++    private static bool processingExternalLinks;
++    private static bool externalDecisionOpen;
++    private static int rejectedExternalLinks;
++    private static long externalGeneration;
+ 
+-    /// <summary>Prefills the dialer or a new SMS draft from a pending link. Never calls or sends.</summary>
+-    public static void TryApplyPendingExternalLink()
++    private static void QueueExternalLink(ExternalLink? link, bool rejection)
+     {
+-        if (MainWindow?.Content is not Frame { Content: MainPage mainPage }) return;
+-        var activation = PendingExternalLink.Take();
+-        if (activation is null) return;
+-        if (activation.IsRejection)
++        externalGeneration++;
++        if (rejection && MainWindow?.Content is Frame { Content: MainPage })
+         {
+-            Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowInvalidExternalDial(activation);
+-            mainPage.NavigateToPage("Calls");
+-            return;
++            // Disarm a waiting call immediately, even while a draft dialog is open.
++            Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowInvalidExternalDial(
++                new ExternalActivation(Guid.NewGuid().ToString(), null, true));
++        }
++        var call = Ioc.Default.GetService<ICallFeature>();
++        var callActive = call?.PrimaryCall is not null || call?.SecondaryCall is not null;
++        if (((externalDecisionOpen || callActive) && link is { IsSms: false }) || !PendingExternalLink.Replace(link, rejection))
++            rejectedExternalLinks++;
++        TryApplyPendingExternalLink();
++    }
++
++    public static async void TryApplyPendingExternalLink()
++    {
++        if (processingExternalLinks || MainWindow?.Content is not Frame { Content: MainPage mainPage }) return;
++        processingExternalLinks = true;
++        var failed = false;
++        var modalWasShown = false;
++        var callDispatched = false;
++        try
++        {
++            ExternalActivation? activation;
++            while ((activation = PendingExternalLink.Take()) is not null)
++            {
++                if (activation.IsRejection)
++                {
++                    Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowInvalidExternalDial(activation);
++                    mainPage.NavigateToPage("Calls");
++                    continue;
++                }
++                var link = activation.Link!;
++                if (!link.IsSms)
++                {
++                    // A queued request must never be delayed by a dialog or a previous call.
++                    var call = Ioc.Default.GetService<ICallFeature>();
++                    if (modalWasShown || callDispatched || call?.PrimaryCall is not null || call?.SecondaryCall is not null ||
++                        DateTimeOffset.UtcNow - activation.ReceivedAt >= TimeSpan.FromSeconds(60))
++                    {
++                        rejectedExternalLinks++;
++                        continue;
++                    }
++                    callDispatched = true;
++                    var dialImmediately = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.AutoDialTelLinks;
++                    Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(activation.Id, link.Numbers[0], dialImmediately, DateTimeOffset.UtcNow - activation.ReceivedAt);
++                    mainPage.NavigateToPage("Calls");
++                    continue;
++                }
++                var vm = Ioc.Default.GetRequiredService<MessagesViewModel>();
++                if (ExternalDraftDecision.NeedsDecision(vm.MessageText, vm.StagedAttachments.Count))
++                {
++                    var generation = externalGeneration;
++                    var ticket = new ExternalDraftTicket();
++                    var call = Ioc.Default.GetService<ICallFeature>();
++                    System.ComponentModel.PropertyChangedEventHandler changed = (_, _) => ticket.Invalidate();
++                    System.Collections.Specialized.NotifyCollectionChangedEventHandler collectionChanged = (_, _) => ticket.Invalidate();
++                    EventHandler callChanged = (_, _) => ticket.Invalidate();
++                    vm.PropertyChanged += changed;
++                    vm.StagedAttachments.CollectionChanged += collectionChanged;
++                    vm.NewConversationRecipients.CollectionChanged += collectionChanged;
++                    if (call is not null) call.ActiveCallChanged += callChanged;
++                    var text = vm.MessageText;
++                    var attachments = vm.StagedAttachments.ToArray();
++                    var recipients = vm.NewConversationRecipients.ToArray();
++                    var device = vm.ActiveDevice;
++                    var conversation = vm.SelectedConversation;
++                    var newConversation = vm.IsNewConversation;
++                    var dialog = new ContentDialog
++                    {
++                        Title = "Replace your message draft?",
++                        Content = "Your current message and attachments will be discarded if you replace them.",
++                        PrimaryButtonText = "Replace draft",
++                        CloseButtonText = "Cancel",
++                        DefaultButton = ContentDialogButton.Close,
++                        XamlRoot = MainWindow.Content.XamlRoot
++                    };
++                    modalWasShown = true;
++                    externalDecisionOpen = true;
++                    ContentDialogResult decision;
++                    try { decision = await dialog.ShowAsync(); }
++                    finally
++                    {
++                        externalDecisionOpen = false;
++                        vm.PropertyChanged -= changed;
++                        vm.StagedAttachments.CollectionChanged -= collectionChanged;
++                        vm.NewConversationRecipients.CollectionChanged -= collectionChanged;
++                        if (call is not null) call.ActiveCallChanged -= callChanged;
++                    }
++                    var unchanged = generation == externalGeneration && text == vm.MessageText &&
++                        attachments.SequenceEqual(vm.StagedAttachments) && recipients.SequenceEqual(vm.NewConversationRecipients) &&
++                        ReferenceEquals(device, vm.ActiveDevice) && ReferenceEquals(conversation, vm.SelectedConversation) &&
++                        newConversation == vm.IsNewConversation && !Ioc.Default.GetRequiredService<CallsPageViewModel>().IsDialRequestBusy &&
++                        call?.PrimaryCall is null && call?.SecondaryCall is null;
++                    if (!unchanged && decision == ContentDialogResult.Primary) rejectedExternalLinks++;
++                    if (!unchanged) ticket.Invalidate();
++                    if (!ticket.Consume(decision == ContentDialogResult.Primary)) continue;
++                }
++                ExternalDraftDecision.Apply(true, () => vm.PrepareExternalDraft(link.Numbers, link.Body));
++                mainPage.NavigateToPage("Messages");
++            }
++            if (rejectedExternalLinks > 0)
++            {
++                var count = rejectedExternalLinks;
++                rejectedExternalLinks = 0;
++                mainPage.ShowExternalActivationNotice(count);
++            }
+         }
+-        var link = activation.Link!;
+-        if (link.IsSms)
++        catch (Exception ex)
+         {
+-            Ioc.Default.GetRequiredService<MessagesViewModel>().PrepareExternalDraft(link.Numbers, link.Body);
+-            mainPage.NavigateToPage("Messages");
++            failed = true;
++            Serilog.Log.Warning("Unable to process external request: {ErrorType}", ex.GetType().Name);
++            var count = 1 + rejectedExternalLinks + PendingExternalLink.RejectPending();
++            rejectedExternalLinks = 0;
++            mainPage.ShowExternalActivationNotice(count);
+         }
+-        else
++        finally
+         {
+-            var dialImmediately = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.AutoDialTelLinks;
+-            Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(activation.Id, link.Numbers[0], dialImmediately);
+-            mainPage.NavigateToPage("Calls");
++            externalDecisionOpen = false;
++            processingExternalLinks = false;
++            if (!failed && (rejectedExternalLinks > 0 || PendingExternalLink.HasPending)) TryApplyPendingExternalLink();
+         }
+     }
+ 
+diff --git a/src/Sefirah/Platforms/Windows/Calling/PhoneLineService.cs b/src/Sefirah/Platforms/Windows/Calling/PhoneLineService.cs
+index b80821a..be9e085 100644
+--- a/src/Sefirah/Platforms/Windows/Calling/PhoneLineService.cs
++++ b/src/Sefirah/Platforms/Windows/Calling/PhoneLineService.cs
+@@ -23,7 +23,8 @@ public sealed class PhoneLineService(
+     private readonly ConcurrentDictionary<Guid, PhoneLine> phoneLinesByLineId = new();
+ 
+     private DeviceWatcher? pltDeviceWatcher;
+-    private PhoneLineWatcher? phoneLineWatcher;
++    private WatcherRecovery<PhoneLineWatcher>? watcherRecovery;
++    private int initialized;
+     private CancellationTokenSource? refreshCts;
+ 
+     private PairedDevice? ActiveDevice => deviceManager.ActiveDevice;
+@@ -37,6 +38,7 @@ public sealed class PhoneLineService(
+ 
+     public async Task InitializeAsync()
+     {
++        if (Interlocked.Exchange(ref initialized, 1) != 0) return;
+         var contractOk = CallingFeatureUtils.IsBluetoothCallingSupportedByPlatform();
+         if (!contractOk)
+             logger.Warn("CallsPhoneContract v5 not present on this OS.");
+@@ -46,7 +48,7 @@ public sealed class PhoneLineService(
+             logger.Warn("Phone line transport LAF not unlocked.");
+ 
+         var callingSupported = contractOk && transportApisOk;
+-        if (!callingSupported) 
++        if (!callingSupported)
+         {
+             SetLineStatus(CallingLineStatus.NotSupported);
+             return;
+@@ -55,7 +57,7 @@ public sealed class PhoneLineService(
+         if (!supportsCallControl)
+             logger.Info("CallsPhoneContract v6 not present");
+ 
+-        if (!await bluetoothRadioManager.RefreshAsync()) 
++        if (!await bluetoothRadioManager.RefreshAsync())
+         {
+             SetLineStatus(CallingLineStatus.BluetoothAdapterNotFound);
+             return;
+@@ -88,59 +90,77 @@ public sealed class PhoneLineService(
+ 
+     private async Task StartPhoneLineWatcherAsync()
+     {
+-        try
+-        {
+-            var store = await PhoneCallManager.RequestStoreAsync();
+-            phoneLineWatcher = store.RequestLineWatcher();
+-            phoneLineWatcher.LineAdded += OnPhoneLineAdded;
+-            phoneLineWatcher.LineRemoved += OnPhoneLineRemoved;
+-            phoneLineWatcher.Stopped += OnPhoneLineWatcherStopped;
+-            phoneLineWatcher.LineUpdated += OnPhoneLineUpdated;
+-            phoneLineWatcher.Start();
+-        }
+-        catch (Exception ex)
+-        {
+-            logger.Error("Failed to start PhoneLine watcher", ex);
+-            phoneLineWatcher = null;
+-        }
++        watcherRecovery = new WatcherRecovery<PhoneLineWatcher>(
++            async () => (await PhoneCallManager.RequestStoreAsync()).RequestLineWatcher(),
++            watcher =>
++            {
++                watcher.LineAdded += OnPhoneLineAdded;
++                watcher.LineRemoved += OnPhoneLineRemoved;
++                watcher.LineUpdated += OnPhoneLineUpdated;
++                watcher.Stopped += OnPhoneLineWatcherStopped;
++            },
++            watcher =>
++            {
++                watcher.LineAdded -= OnPhoneLineAdded;
++                watcher.LineRemoved -= OnPhoneLineRemoved;
++                watcher.LineUpdated -= OnPhoneLineUpdated;
++                watcher.Stopped -= OnPhoneLineWatcherStopped;
++            },
++            watcher => watcher.Start(),
++            async _ => await RefreshStateAsync(),
++            ex => logger.Error("Failed to start PhoneLine watcher", ex),
++            maxRecoveries: 3);
++        await watcherRecovery.StartAsync();
+     }
+ 
+     private async void OnPhoneLineUpdated(PhoneLineWatcher sender, PhoneLineWatcherEventArgs args)
+     {
++        if (watcherRecovery?.IsCurrent(sender) != true) return;
+         var line = await PhoneLine.FromIdAsync(args.LineId);
+-        if (line is null) return;
++        if (line is null || watcherRecovery?.IsCurrent(sender) != true) return;
+ 
+         logger.Debug($"PhoneLine updated {args.LineId} (DisplayName={line.DisplayName})");
+-        phoneLinesByLineId[args.LineId] = line;
++        if (watcherRecovery?.RunIfCurrent(sender, () => phoneLinesByLineId[args.LineId] = line) != true) return;
+         await RefreshStateAsync();
+         if (supportsCallControl)
+-            CheckActiveCalls(line);
++            CheckActiveCalls(line, sender);
+     }
+ 
+-    private void OnPhoneLineWatcherStopped(PhoneLineWatcher sender, object args) => logger.Warn("PhoneLine watcher stopped");
++    private async void OnPhoneLineWatcherStopped(PhoneLineWatcher sender, object args)
++    {
++        if (watcherRecovery?.IsCurrent(sender) != true) return;
++        logger.Warn("PhoneLine watcher stopped; attempting bounded recovery");
++        await watcherRecovery.StoppedAsync(sender, () =>
++        {
++            phoneLinesByLineId.Clear();
++            SetLineStatus(CallingLineStatus.NotLinked);
++        });
++    }
+ 
+     private async void OnPhoneLineAdded(PhoneLineWatcher sender, PhoneLineWatcherEventArgs args)
+     {
++        if (watcherRecovery?.IsCurrent(sender) != true) return;
+         var line = await PhoneLine.FromIdAsync(args.LineId);
+-        if (line is null) return; 
++        if (line is null || watcherRecovery?.IsCurrent(sender) != true) return;
+ 
+         logger.Debug($"PhoneLine added/updated {args.LineId} (DisplayName={line.DisplayName})");
+-        phoneLinesByLineId[args.LineId] = line;
++        if (watcherRecovery?.RunIfCurrent(sender, () => phoneLinesByLineId[args.LineId] = line) != true) return;
+         await RefreshStateAsync();
+         if (supportsCallControl)
+-            CheckActiveCalls(line);
++            CheckActiveCalls(line, sender);
+     }
+ 
+     private async void OnPhoneLineRemoved(PhoneLineWatcher sender, PhoneLineWatcherEventArgs args)
+     {
++        if (watcherRecovery?.IsCurrent(sender) != true) return;
+         logger.Debug($"PhoneLine removed {args.LineId}");
+-        phoneLinesByLineId.TryRemove(args.LineId, out _);
++        if (watcherRecovery?.RunIfCurrent(sender, () => phoneLinesByLineId.TryRemove(args.LineId, out _)) != true) return;
+         await RefreshStateAsync();
+     }
+ 
+     private void OnCallStateChanged(object? sender, object e) => CheckActiveCalls();
+ 
+-    private async void CheckActiveCalls(PhoneLine line)
++    private async void CheckActiveCalls(PhoneLine line, PhoneLineWatcher watcher)
+     {
+         try
+         {
+@@ -150,7 +170,7 @@ public sealed class PhoneLineService(
+                 if (string.IsNullOrEmpty(line.TransportDeviceId))
+                     continue;
+ 
+-                CallStateChanged?.Invoke(this, new PhoneCall(activeCall, line.TransportDeviceId));
++                watcherRecovery?.RunIfCurrent(watcher, () => CallStateChanged?.Invoke(this, new PhoneCall(activeCall, line.TransportDeviceId)));
+             }
+         }
+         catch (Exception ex)
+@@ -161,6 +181,8 @@ public sealed class PhoneLineService(
+ 
+     private async void CheckActiveCalls()
+     {
++        var watcher = watcherRecovery?.Snapshot;
++        if (watcher is null) return;
+         var seenCallIds = new HashSet<string>(StringComparer.Ordinal);
+ 
+         foreach (var (lineId, line) in phoneLinesByLineId)
+@@ -175,7 +197,7 @@ public sealed class PhoneLineService(
+                         if (string.IsNullOrEmpty(line.TransportDeviceId))
+                             continue;
+ 
+-                        CallStateChanged?.Invoke(this, new PhoneCall(activeCall, line.TransportDeviceId));
++                        watcherRecovery?.RunIfCurrent(watcher, () => CallStateChanged?.Invoke(this, new PhoneCall(activeCall, line.TransportDeviceId)));
+                     }
+                 }
+             }
+@@ -231,8 +253,9 @@ public sealed class PhoneLineService(
+     }
+ 
+     public async Task RefreshStateAsync(CancellationToken cancellationToken = default)
+-    { 
+-        if (bluetoothRadioManager.RadioState is not RadioState.On) 
++    {
++        var watcher = watcherRecovery?.Snapshot;
++        if (bluetoothRadioManager.RadioState is not RadioState.On)
+         {
+             SetLineStatus(CallingLineStatus.BluetoothAdapterOff);
+             return;
+@@ -256,7 +279,8 @@ public sealed class PhoneLineService(
+             await SaveTransportIdAsync(device, transportId);
+         }
+ 
+-        SetLineStatus(await ConnectTransportAsync(transportId, cancellationToken));
++        var status = await ConnectTransportAsync(transportId, cancellationToken);
++        watcherRecovery?.RunIfCurrent(watcher, () => SetLineStatus(watcher is null ? CallingLineStatus.NotLinked : status));
+     }
+ 
+     private async Task<CallingLineStatus> ConnectTransportAsync(string transportDeviceId, CancellationToken cancellationToken = default)
+@@ -322,7 +346,7 @@ public sealed class PhoneLineService(
+     }
+ 
+     private async void OnBluetoothRadioStateChanged(RadioState radioState)
+-    {   
++    {
+         await RefreshStateAsync();
+     }
+ 
+diff --git a/src/Sefirah/Platforms/Windows/Calling/WatcherRecovery.cs b/src/Sefirah/Platforms/Windows/Calling/WatcherRecovery.cs
+new file mode 100644
+index 0000000..996a7c9
+--- /dev/null
++++ b/src/Sefirah/Platforms/Windows/Calling/WatcherRecovery.cs
+@@ -0,0 +1,99 @@
++namespace Sefirah.Platforms.Windows.Calling;
++
++// Owns one subscription at a time. Recovery has a lifetime budget, including failed starts.
++internal sealed class WatcherRecovery<T> where T : class
++{
++    private readonly Func<Task<T>> create;
++    private readonly Action<T> subscribe, unsubscribe, start;
++    private readonly Func<T, Task> recovered;
++    private readonly Action<Exception> onError;
++    private readonly int maxRecoveries;
++    private readonly SemaphoreSlim gate = new(1, 1);
++    private readonly object sync = new();
++    private T? current;
++    private int recoveries;
++    private bool initialized;
++
++    public WatcherRecovery(Func<Task<T>> create, Action<T> subscribe, Action<T> unsubscribe,
++        Action<T> start, Func<T, Task> recovered, Action<Exception> onError, int maxRecoveries)
++    {
++        this.create = create; this.subscribe = subscribe; this.unsubscribe = unsubscribe;
++        this.start = start; this.recovered = recovered; this.onError = onError;
++        this.maxRecoveries = maxRecoveries;
++    }
++
++    public bool IsCurrent(T watcher) { lock (sync) return ReferenceEquals(current, watcher); }
++    public T? Snapshot { get { lock (sync) return current; } }
++    public bool RunIfCurrent(T? watcher, Action action)
++    {
++        lock (sync)
++        {
++            if (!ReferenceEquals(current, watcher)) return false;
++            action();
++            return true;
++        }
++    }
++
++    public async Task StartAsync()
++    {
++        await gate.WaitAsync();
++        try
++        {
++            if (initialized) return;
++            initialized = true;
++            if (!await TryStartAsync()) await RecoverAsync();
++        }
++        finally { gate.Release(); }
++    }
++
++    public async Task StoppedAsync(T watcher, Action? invalidated = null)
++    {
++        await gate.WaitAsync();
++        try
++        {
++            lock (sync)
++            {
++                if (!ReferenceEquals(current, watcher)) return;
++                current = null;
++                invalidated?.Invoke();
++            }
++            unsubscribe(watcher);
++            await RecoverAsync();
++        }
++        finally { gate.Release(); }
++    }
++
++    private async Task RecoverAsync()
++    {
++        while (recoveries < maxRecoveries)
++        {
++            recoveries++;
++            if (await TryStartAsync()) return;
++        }
++    }
++
++    private async Task<bool> TryStartAsync()
++    {
++        T? watcher = null;
++        try
++        {
++            watcher = await create();
++            subscribe(watcher);
++            lock (sync) current = watcher;
++            start(watcher);
++            try { await recovered(watcher); }
++            catch (Exception ex) { onError(ex); }
++            return true;
++        }
++        catch (Exception ex)
++        {
++            if (watcher is not null)
++            {
++                lock (sync) { if (ReferenceEquals(current, watcher)) current = null; }
++                unsubscribe(watcher);
++            }
++            onError(ex);
++            return false;
++        }
++    }
++}
+diff --git a/src/Sefirah/Services/ExternalDialCoordinator.cs b/src/Sefirah/Services/ExternalDialCoordinator.cs
+index c81fd89..766adf6 100644
+--- a/src/Sefirah/Services/ExternalDialCoordinator.cs
++++ b/src/Sefirah/Services/ExternalDialCoordinator.cs
+@@ -12,6 +12,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
+     private string? device;
+     private string? transport;
+     private long started;
++    private TimeSpan remaining;
+     private bool switchedDuringSubmission;
+     public bool RejectedDuringSubmission { get; private set; }
+     public DialResult? Result { get; private set; }
+@@ -20,7 +21,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
+     public ExternalDialStatus Status { get; private set; }
+     public event Action? Changed;
+ 
+-    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready)
++    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready, TimeSpan? queuedFor = null)
+     {
+         lock (gate)
+         {
+@@ -32,6 +33,8 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
+             switchedDuringSubmission = false;
+             RejectedDuringSubmission = false;
+             if (!autoDial) { SetStatus(ExternalDialStatus.Prefilled); return true; }
++            remaining = TimeSpan.FromSeconds(60) - (queuedFor > TimeSpan.Zero ? queuedFor.Value : TimeSpan.Zero);
++            if (remaining <= TimeSpan.Zero) { SetStatus(ExternalDialStatus.Expired); return true; }
+             started = clock.GetTimestamp();
+             pending = new CancellationTokenSource();
+             SetStatus(ExternalDialStatus.AwaitingDevice);
+@@ -93,7 +96,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
+     private void StartLocked(string? currentDevice, string? currentTransport)
+     {
+         if (Status != ExternalDialStatus.AwaitingDevice || currentDevice is null) return;
+-        if (clock.GetElapsedTime(started) >= TimeSpan.FromSeconds(60)) { pending?.Cancel(); SetStatus(ExternalDialStatus.Expired); return; }
++        if (clock.GetElapsedTime(started) >= remaining) { pending?.Cancel(); SetStatus(ExternalDialStatus.Expired); return; }
+         if (device is not null && device != currentDevice) { Cancel(); return; }
+         if (transport is not null && !string.Equals(transport, currentTransport, StringComparison.OrdinalIgnoreCase)) { Cancel(); return; }
+         device ??= currentDevice;
+@@ -104,7 +107,7 @@ public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, str
+     }
+     private async Task ExpireAsync(CancellationTokenSource token)
+     {
+-        try { await Task.Delay(TimeSpan.FromSeconds(60), clock, token.Token); }
++        try { await Task.Delay(remaining, clock, token.Token); }
+         catch (OperationCanceledException) { return; }
+         lock (gate)
+             if (ReferenceEquals(pending, token) && Status == ExternalDialStatus.AwaitingDevice) SetStatus(ExternalDialStatus.Expired);
+diff --git a/src/Sefirah/Services/PendingExternalActivation.cs b/src/Sefirah/Services/PendingExternalActivation.cs
+index 1dcf160..7b9b957 100644
+--- a/src/Sefirah/Services/PendingExternalActivation.cs
++++ b/src/Sefirah/Services/PendingExternalActivation.cs
+@@ -2,17 +2,60 @@ using Sefirah.Utils;
+ 
+ namespace Sefirah.Services;
+ 
+-public sealed partial record ExternalActivation(string Id, ExternalLink? Link, bool IsRejection);
++public sealed partial record ExternalActivation(string Id, ExternalLink? Link, bool IsRejection)
++{
++    public DateTimeOffset ReceivedAt { get; init; } = DateTimeOffset.UtcNow;
++}
+ 
+ public sealed class PendingExternalActivation
+ {
+-    private ExternalActivation? pending;
+-    public void Replace(ExternalLink? value, bool isRejection)
+-        => pending = value is null && !isRejection ? null : new(Guid.NewGuid().ToString(), value, isRejection);
+-    public ExternalActivation? Take()
++    public const int Capacity = 8;
++    public int RejectPending()
++    {
++        var count = pending.Count;
++        pending.Clear();
++        return count;
++    }
++    private readonly Queue<ExternalActivation> pending = new();
++
++    public bool Replace(ExternalLink? value, bool isRejection)
++    {
++        if (value is null && !isRejection) return false;
++        if (isRejection)
++        {
++            // An invalid link disarms any queued call before the UI can dispatch it.
++            var retained = pending.Where(a => a.Link?.IsSms == true).ToArray();
++            pending.Clear();
++            foreach (var activation in retained) pending.Enqueue(activation);
++        }
++        if (pending.Count >= Capacity) return false;
++        pending.Enqueue(new(Guid.NewGuid().ToString(), value, isRejection));
++        return true;
++    }
++
++    public bool HasPending => pending.Count > 0;
++
++    public ExternalActivation? Take() => pending.Count == 0 ? null : pending.Dequeue();
++}
++
++public static class ExternalDraftDecision
++{
++    public static bool NeedsDecision(string? text, int attachmentCount) => !string.IsNullOrEmpty(text) || attachmentCount > 0;
++    public static void Apply(bool replace, Action applyReplacement)
++    {
++        if (replace) applyReplacement();
++    }
++}
++
++public sealed class ExternalDraftTicket
++{
++    private bool invalidated;
++    private bool consumed;
++    public void Invalidate() => invalidated = true;
++    public bool Consume(bool approved)
+     {
+-        var result = pending;
+-        pending = null;
+-        return result;
++        if (consumed) return false;
++        consumed = true;
++        return approved && !invalidated;
+     }
+ }
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.cs b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+index 33e4a1f..8798936 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+@@ -271,6 +271,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+     private bool externalDialPending;
+ 
+     private bool manualDialInProgress;
++    public bool IsDialRequestBusy => manualDialInProgress || externalCoordinator.IsBusy;
+     private bool displayExternalDialStatus;
+     private ExternalDialCoordinator? externalCoordinatorField;
+     private ExternalDialCoordinator externalCoordinator => externalCoordinatorField ??= new ExternalDialCoordinator(
+@@ -282,7 +283,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+     [ObservableProperty]
+     public partial bool CanCancelExternalDial { get; set; }
+ 
+-    public void PrepareExternalDial(string requestId, string number, bool dialImmediately)
++    public void PrepareExternalDial(string requestId, string number, bool dialImmediately, TimeSpan? queuedFor = null)
+     {
+         if (externalCoordinator.IsBusy || manualDialInProgress)
+         {
+@@ -301,7 +302,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         }
+         displayExternalDialStatus = true;
+         externalCoordinator.Request(requestId, number, ActiveDevice?.Id,
+-            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer);
++            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer, queuedFor);
+     }
+ 
+     private async void OnExternalDialStatusChanged()
+diff --git a/src/Sefirah/Views/MainPage.xaml b/src/Sefirah/Views/MainPage.xaml
+index 95ca3c6..c3f56ad 100644
+--- a/src/Sefirah/Views/MainPage.xaml
++++ b/src/Sefirah/Views/MainPage.xaml
+@@ -350,6 +350,7 @@
+ 
+             <Grid win:Margin="0,32,0,0">
+                 <Grid.RowDefinitions>
++                    <RowDefinition Height="Auto" />
+                     <RowDefinition Height="Auto" />
+                     <RowDefinition Height="*" />
+                 </Grid.RowDefinitions>
+@@ -428,11 +429,13 @@
+ 
+                 <Frame
+                     x:Name="ContentFrame"
+-                    Grid.Row="1"
++                    Grid.Row="2"
+                     Background="{ThemeResource LayerFillColorDefault}"
+                     BorderBrush="{StaticResource CardStrokeColorDefault}"
+                     BorderThickness="1,1,0,0"
+                     CornerRadius="10,0,0,0" />
++                <InfoBar x:Name="ExternalActivationNotice" Grid.Row="1" IsOpen="False"
++                    Severity="Warning" IsClosable="True" Title="External request not opened" />
+             </Grid>
+         </NavigationView>
+         <userControls:TitleBar
+diff --git a/src/Sefirah/Views/MainPage.xaml.cs b/src/Sefirah/Views/MainPage.xaml.cs
+index 0ff5653..026c14a 100644
+--- a/src/Sefirah/Views/MainPage.xaml.cs
++++ b/src/Sefirah/Views/MainPage.xaml.cs
+@@ -10,6 +10,11 @@ public sealed partial class MainPage : Page
+     public MainPageViewModel ViewModel { get; }
+     public DevicesViewModel DevicesViewModel { get; }
+     private readonly ISessionManager SessionManager = Ioc.Default.GetRequiredService<ISessionManager>();
++    public void ShowExternalActivationNotice(int count)
++    {
++        ExternalActivationNotice.Message = $"{count} request(s) could not be opened safely. Your current draft was kept. Please open the links again.";
++        ExternalActivationNotice.IsOpen = true;
++    }
+ 
+     // Left = inline expanded (open). Used at ≥1200 and at ≤360 so the pane fills the min window.
+     // LeftCompact = rail when closed, overlay when open.

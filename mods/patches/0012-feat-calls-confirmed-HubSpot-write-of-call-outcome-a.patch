@@ -1,0 +1,1669 @@
+From 0ed86f678acc993e5b14d5b49426ce370008d357 Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:17:09 +0100
+Subject: [PATCH 12/15] feat(calls): confirmed HubSpot write of call outcome
+ and Compass note (F10, F11)
+
+Mod export: squash of feat/crm-call-writeback (0ab4ac4, e440c95) as merged in a90921b. Off until Portal ID and token are saved.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Sefirah/Dialogs/CallWriteDialog.cs        | 313 ++++++++++++++++++
+ src/Sefirah/Helpers/AppLifecycleHelper.cs     |   8 +
+ .../Desktop/ServiceCollectionExtensions.cs    |   1 +
+ .../Services/HubSpotCredentialStore.cs        |  18 +
+ .../Windows/ServiceCollectionExtensions.cs    |   1 +
+ .../Services/HubSpotCredentialStore.cs        |  78 +++++
+ .../Services/Integrations/CallOutbox.cs       |  32 +-
+ .../Services/Integrations/CallWriteDraft.cs   |  85 +++++
+ .../Services/Integrations/CallWriteService.cs |  71 ++++
+ .../Services/Integrations/CallWriteStore.cs   | 141 ++++++++
+ .../Integrations/CompassNoteFormatter.cs      |  79 +++++
+ .../HubSpot/HttpClientHubSpotHttp.cs          |  30 ++
+ .../HubSpot/HubSpotAccountVerifier.cs         |  69 ++++
+ .../Integrations/HubSpot/HubSpotCallSink.cs   | 247 ++++++++++++++
+ .../HubSpot/HubSpotContactLookup.cs           |  64 ++++
+ .../Integrations/HubSpot/HubSpotContracts.cs  |  32 ++
+ src/Sefirah/ViewModels/CallsPageViewModel.cs  |   9 +
+ .../ViewModels/Settings/GeneralViewModel.cs   |  77 +++++
+ src/Sefirah/Views/CallsPage.xaml              |  30 +-
+ src/Sefirah/Views/CallsPage.xaml.cs           |  28 ++
+ src/Sefirah/Views/Settings/GeneralPage.xaml   |  15 +
+ 21 files changed, 1417 insertions(+), 11 deletions(-)
+ create mode 100644 src/Sefirah/Dialogs/CallWriteDialog.cs
+ create mode 100644 src/Sefirah/Platforms/Desktop/Services/HubSpotCredentialStore.cs
+ create mode 100644 src/Sefirah/Platforms/Windows/Services/HubSpotCredentialStore.cs
+ create mode 100644 src/Sefirah/Services/Integrations/CallWriteDraft.cs
+ create mode 100644 src/Sefirah/Services/Integrations/CallWriteService.cs
+ create mode 100644 src/Sefirah/Services/Integrations/CallWriteStore.cs
+ create mode 100644 src/Sefirah/Services/Integrations/CompassNoteFormatter.cs
+ create mode 100644 src/Sefirah/Services/Integrations/HubSpot/HttpClientHubSpotHttp.cs
+ create mode 100644 src/Sefirah/Services/Integrations/HubSpot/HubSpotAccountVerifier.cs
+ create mode 100644 src/Sefirah/Services/Integrations/HubSpot/HubSpotCallSink.cs
+ create mode 100644 src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs
+ create mode 100644 src/Sefirah/Services/Integrations/HubSpot/HubSpotContracts.cs
+
+diff --git a/src/Sefirah/Dialogs/CallWriteDialog.cs b/src/Sefirah/Dialogs/CallWriteDialog.cs
+new file mode 100644
+index 0000000..36454d9
+--- /dev/null
++++ b/src/Sefirah/Dialogs/CallWriteDialog.cs
+@@ -0,0 +1,313 @@
++using System.Globalization;
++using System.Net.Http;
++using Microsoft.UI.Xaml;
++using Microsoft.UI.Xaml.Controls;
++using Sefirah.Data.Models;
++using Sefirah.Services.Integrations;
++using Sefirah.Services.Integrations.HubSpot;
++using Windows.ApplicationModel.DataTransfer;
++using Windows.System;
++
++namespace Sefirah.Dialogs;
++
++/// <summary>
++/// Post-call draft (F10/F11). Shows exactly what would be written (record, direction, duration, technical state, outcome, note);
++/// the user picks the outcome and, if several records share the number, the record. Nothing is written to HubSpot until
++/// "Zapsat do HubSpotu" is pressed. "Kopírovat pro Compass" only copies text and opens Compass; the user writes it there.
++/// </summary>
++public sealed partial class CallWriteDialog : ContentDialog
++{
++    private static readonly CallBusinessOutcome[] Outcomes = Enum.GetValues<CallBusinessOutcome>();
++
++    private readonly CallWriteDraft draft;
++    private readonly string? phoneContactName;
++    private readonly CallWriteService service;
++    private readonly HubSpotCallSink sink;
++    private readonly ComboBox targetBox = new() { Header = "Záznam v HubSpotu (asociace)", HorizontalAlignment = HorizontalAlignment.Stretch };
++    private readonly ComboBox outcomeBox = new() { Header = "Výsledek hovoru (vyberte)", HorizontalAlignment = HorizontalAlignment.Stretch };
++    private readonly TextBox noteBox = new() { Header = "Poznámka", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 80 };
++    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
++    private readonly string? lookupError;
++    private readonly bool storeUnreadable;
++    private bool locked;
++    private bool editable;
++
++    private CallWriteDialog(CallWriteDraft draft, string? phoneContactName, CallWriteRecord? existing, bool reconfirm, bool storeUnreadable,
++        string? lookupError, CallWriteService service, HubSpotCallSink sink)
++    {
++        this.draft = draft;
++        this.phoneContactName = phoneContactName;
++        this.service = service;
++        this.sink = sink;
++        this.lookupError = lookupError;
++        this.storeUnreadable = storeUnreadable;
++
++        XamlRoot = App.MainWindow.Content!.XamlRoot;
++        Style = (Style)Application.Current.Resources["DefaultContentDialogStyle"];
++        Title = "Výsledek hovoru";
++        PrimaryButtonText = "Zapsat do HubSpotu";
++        SecondaryButtonText = "Kopírovat pro Compass";
++        CloseButtonText = "Zavřít";
++        DefaultButton = ContentDialogButton.Close;
++
++        var ev = draft.Event;
++        var details = new StackPanel { Spacing = 2 };
++        details.Children.Add(new TextBlock { Text = $"{(ev.Direction == CallDirection.Outgoing ? "Odchozí" : "Příchozí")} hovor: {ev.Number}", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
++        details.Children.Add(new TextBlock { Text = "Začátek: " + ev.StartUtc.ToLocalTime().ToString("d. M. yyyy H:mm", CultureInfo.InvariantCulture) });
++        details.Children.Add(new TextBlock { Text = $"Délka: {ev.DurationSeconds} s · technický stav telefonu: {ev.TechnicalState}" });
++
++        targetBox.ItemsSource = draft.Candidates.Select(t => $"{t.DisplayName} · {TypeName(t.ObjectType)} {t.ObjectId}").ToList();
++        targetBox.SelectedIndex = draft.SelectedTarget is { } selected ? IndexOf(draft.Candidates, selected) : -1;
++        targetBox.PlaceholderText = draft.Candidates.Count == 0 ? "Žádný záznam nenalezen" : "Vyberte záznam";
++        outcomeBox.ItemsSource = Outcomes.Select(CallBusinessOutcomeText.ToCzech).ToList();
++        outcomeBox.SelectedIndex = -1; // always chosen by the user, never preset from duration
++        outcomeBox.PlaceholderText = "Nevybráno";
++
++
++        var panel = new StackPanel { Spacing = 12, MinWidth = 360 };
++        panel.Children.Add(details);
++        panel.Children.Add(targetBox);
++        panel.Children.Add(outcomeBox);
++        panel.Children.Add(noteBox);
++        panel.Children.Add(status);
++        Content = new ScrollViewer { Content = panel };
++
++        PrimaryButtonClick += OnPrimaryClick;
++        SecondaryButtonClick += OnSecondaryClick;
++
++        if (storeUnreadable)
++        {
++            // call-writes.json is corrupt or locked: nothing can be confirmed or sent; the file is left untouched.
++            Lock();
++            status.Text = "Soubor potvrzených zápisů (call-writes.json) nejde přečíst. Nic se neodešle; text pro Compass lze zkopírovat.";
++        }
++        else if (existing is not null && !reconfirm)
++        {
++            // Already confirmed earlier: show what was approved; the button only finishes or reconciles that write.
++            var c = existing.Confirmation;
++            targetBox.ItemsSource = new List<string> { $"{c.Target.DisplayName} · {TypeName(c.Target.ObjectType)} {c.Target.ObjectId}" };
++            targetBox.SelectedIndex = 0;
++            outcomeBox.SelectedIndex = Array.IndexOf(Outcomes, c.Outcome);
++            noteBox.Text = c.Note;
++            Lock();
++            ShowState(service.GetEffectiveState(ev.DurableKey));
++        }
++        else
++        {
++            editable = true;
++            if (existing is not null)
++            {
++                // HubSpot definitively rejected the earlier confirmation (nothing was created): prefill it for correction.
++                var c = existing.Confirmation;
++                draft.Outcome = c.Outcome;
++                draft.Note = c.Note;
++                noteBox.Text = c.Note;
++                outcomeBox.SelectedIndex = Array.IndexOf(Outcomes, c.Outcome);
++                if (draft.SelectedTarget is null && draft.Candidates.Contains(c.Target))
++                {
++                    draft.SelectedTarget = c.Target;
++                    targetBox.SelectedIndex = IndexOf(draft.Candidates, c.Target);
++                }
++            }
++            targetBox.SelectionChanged += (_, _) => { draft.SelectedTarget = targetBox.SelectedIndex >= 0 ? draft.Candidates[targetBox.SelectedIndex] : null; Refresh(); };
++            outcomeBox.SelectionChanged += (_, _) => { draft.Outcome = outcomeBox.SelectedIndex >= 0 ? Outcomes[outcomeBox.SelectedIndex] : null; Refresh(); };
++            noteBox.TextChanged += (_, _) => draft.Note = noteBox.Text;
++            status.Text = lookupError
++                ?? (existing is not null ? "HubSpot předchozí zápis odmítl (nic nevzniklo). Opravte návrh a potvrďte ho znovu." : StateHint());
++        }
++        Refresh();
++    }
++
++    /// <summary>Builds the draft for a call-log row. Looks up matching HubSpot contacts (read-only) only when HubSpot is configured.</summary>
++    public static async Task<CallWriteDialog> CreateAsync(string deviceId, CallLog callLog)
++    {
++        var ev = CallEvent.Create(deviceId, callLog.CallLogId, callLog.CallContact.Address, callLog.IsOutgoing,
++            callLog.CallType.ToString(), callLog.TimestampMillis, callLog.DurationSeconds);
++        var service = Ioc.Default.GetRequiredService<CallWriteService>();
++        var sink = Ioc.Default.GetRequiredService<HubSpotCallSink>();
++        CallWriteRecord? existing = null;
++        var reconfirm = false;
++        var storeUnreadable = false;
++        try
++        {
++            existing = service.Get(ev.DurableKey);
++            reconfirm = existing is not null && service.CanReconfirm(ev.DurableKey);
++        }
++        catch (CallWriteStoreException)
++        {
++            storeUnreadable = true;
++        }
++
++        IReadOnlyList<CrmTarget> matches = [];
++        string? lookupError = null;
++        if (!storeUnreadable && (existing is null || reconfirm) && sink.State == HubSpotConnectionState.Ready)
++        {
++            try
++            {
++                matches = await Ioc.Default.GetRequiredService<HubSpotContactLookup>().FindByPhoneAsync(ev.Number, CancellationToken.None);
++            }
++            catch (HubSpotRequestException ex)
++            {
++                if (ex.StatusCode == 401)
++                    sink.MarkCurrentTokenRejected(); // Settings and this dialog then show NeedsReconnect
++                lookupError = ex.StatusCode == 401
++                    ? "HubSpot odmítl přihlášení. Zadejte nový token v Nastavení → Obecné."
++                    : $"Hledání kontaktu v HubSpotu selhalo (HTTP {ex.StatusCode}).";
++            }
++            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
++            {
++                lookupError = "HubSpot teď není dostupný. Zkuste to později.";
++            }
++        }
++
++        var name = callLog.CallContact.DisplayName;
++        var phoneName = string.IsNullOrWhiteSpace(name) || name == callLog.CallContact.Address ? null : name;
++        return new CallWriteDialog(CallWriteDraft.Create(ev, matches), phoneName, existing, reconfirm, storeUnreadable, lookupError, service, sink);
++    }
++
++    private async void OnPrimaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
++    {
++        args.Cancel = true; // stay open to show the result
++        var deferral = args.GetDeferral();
++        try
++        {
++            IsPrimaryButtonEnabled = false;
++            status.Text = "Zapisuji…";
++            var state = await service.ConfirmAndSendAsync(draft, CancellationToken.None);
++            Lock(); // confirmed: what the user approved is no longer editable
++            ShowState(state);
++            if (state == OutboxState.Failed && editable && service.CanReconfirm(draft.Event.DurableKey))
++            {
++                Unlock(); // rejected, nothing created: the user may correct the draft and confirm again
++                status.Text += " Opravte návrh a potvrďte ho znovu.";
++            }
++        }
++        catch (InvalidOperationException ex)
++        {
++            status.Text = ex.Message; // incomplete draft or call older than retention; nothing was stored or sent
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CallWriteStoreException)
++        {
++            try
++            {
++                if (service.Get(draft.Event.DurableKey) is not null)
++                    Lock(); // the confirmation was stored; only the queueing failed
++            }
++            catch (CallWriteStoreException)
++            {
++                Lock();
++            }
++            status.Text = "Zápis se nepodařilo uložit (soubor je nedostupný). Zkuste to znovu.";
++        }
++        catch (Exception ex)
++        {
++            // Never let an async void handler take the app down; the outbox keeps whatever state was already saved.
++            status.Text = "Zápis se nepodařilo dokončit (" + ex.GetType().Name + "). Stav se ověří při dalším pokusu.";
++        }
++        finally
++        {
++            Refresh();
++            deferral.Complete();
++        }
++    }
++
++    private async void OnSecondaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
++    {
++        args.Cancel = true;
++        var deferral = args.GetDeferral();
++        try
++        {
++            var text = CompassNoteFormatter.Format(new CompassNoteInput(
++                draft.SelectedTarget?.DisplayName ?? phoneContactName, null, draft.Event.Direction,
++                draft.Event.StartUtc.ToLocalTime(), draft.Event.DurationSeconds, draft.Outcome, draft.Note));
++            var package = new DataPackage();
++            package.SetText(text);
++            Clipboard.SetContent(package);
++            await Launcher.LaunchUriAsync(CompassNoteFormatter.GetLink(null));
++            status.Text = "Text je ve schránce a Compass se otevírá. Výsledek zapište v Compassu přes Zapsat kontakt (Sefirah do Compassu nic nezapisuje).";
++        }
++        catch (Exception ex)
++        {
++            // e.g. COMException while another app holds the clipboard
++            status.Text = "Text se nepodařilo zkopírovat (" + ex.GetType().Name + "). Zkuste to znovu.";
++        }
++        finally
++        {
++            deferral.Complete();
++        }
++    }
++
++    private void Refresh()
++    {
++        if (storeUnreadable)
++        {
++            IsPrimaryButtonEnabled = false;
++            return;
++        }
++        OutboxState? state;
++        try
++        {
++            state = service.GetEffectiveState(draft.Event.DurableKey);
++        }
++        catch (CallWriteStoreException)
++        {
++            IsPrimaryButtonEnabled = false;
++            return;
++        }
++        var finished = locked && state is OutboxState.Done or OutboxState.Failed;
++        IsPrimaryButtonEnabled = sink.State == HubSpotConnectionState.Ready && !finished
++            && (locked || draft.ValidationError is null);
++        // A lookup failure stays visible: "no record found" would be wrong when the search itself failed.
++        if (!locked && lookupError is null && sink.State == HubSpotConnectionState.Ready && draft.ValidationError is { } error && status.Text != error)
++            status.Text = error;
++    }
++
++    private void Lock()
++    {
++        locked = true;
++        targetBox.IsEnabled = false;
++        outcomeBox.IsEnabled = false;
++        noteBox.IsReadOnly = true;
++    }
++
++    private void Unlock()
++    {
++        locked = false;
++        targetBox.IsEnabled = true;
++        outcomeBox.IsEnabled = true;
++        noteBox.IsReadOnly = false;
++    }
++
++    private void ShowState(OutboxState? state) => status.Text = state switch
++    {
++        OutboxState.Done => "Zapsáno do HubSpotu.",
++        OutboxState.Failed => "HubSpot zápis odmítl (např. chybí oprávnění, jiný portál nebo smazaný záznam). Automaticky se znovu neposílá.",
++        OutboxState.Unknown or OutboxState.InFlight => "Výsledek odeslání není jistý. Před dalším pokusem se ověří, zda záznam v HubSpotu už existuje – nevznikne duplicita.",
++        null => "Zápis není ve frontě (např. ukládání selhalo). Stiskněte Zapsat do HubSpotu znovu.",
++        _ => sink.State == HubSpotConnectionState.NeedsReconnect
++            ? "HubSpot odmítl přihlášení. Zadejte nový token v Nastavení → Obecné; zápis čeká."
++            : "Zápis čeká (HubSpot požádal o zpomalení nebo není připojen). Zkuste to za chvíli znovu."
++    };
++
++    private string StateHint() => sink.State switch
++    {
++        HubSpotConnectionState.NotConfigured => "HubSpot není připojen (Nastavení → Obecné). Text pro Compass lze zkopírovat i tak.",
++        HubSpotConnectionState.NeedsReconnect => "HubSpot odmítl přihlášení. Zadejte nový token v Nastavení → Obecné.",
++        _ => draft.ValidationError ?? "Zkontrolujte návrh a potvrďte zápis."
++    };
++
++    private static string TypeName(CrmObjectType type) => type switch
++    {
++        CrmObjectType.Contact => "kontakt",
++        CrmObjectType.Company => "firma",
++        _ => "obchod"
++    };
++
++    private static int IndexOf(IReadOnlyList<CrmTarget> list, CrmTarget target)
++    {
++        for (var i = 0; i < list.Count; i++)
++            if (list[i] == target)
++                return i;
++        return -1;
++    }
++}
+diff --git a/src/Sefirah/Helpers/AppLifecycleHelper.cs b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+index 74c3973..5b549f6 100644
+--- a/src/Sefirah/Helpers/AppLifecycleHelper.cs
++++ b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+@@ -8,6 +8,7 @@ using Sefirah.Platforms.Desktop;
+ #endif
+ using Sefirah.Services;
+ using Sefirah.Services.Integrations;
++using Sefirah.Services.Integrations.HubSpot;
+ using Sefirah.Services.Transfer;
+ using Sefirah.Services.Integrations.GoogleContacts;
+ using Sefirah.Services.Settings;
+@@ -153,6 +154,13 @@ public static class AppLifecycleHelper
+                         sp.GetRequiredService<ILogger>().LogWarning("Call outbox file could not be opened ({Error}); it is left untouched and the load is retried before each use.", outbox.LoadError);
+                     return outbox;
+                 })
++                // Confirmed CRM write of call outcomes (F10). Off until the user saves a HubSpot token (IHubSpotCredentialStore is
++                // empty by default); nothing is queued or sent without an explicit confirmation in the call write dialog.
++                .AddSingleton<IHubSpotHttp, HttpClientHubSpotHttp>()
++                .AddSingleton(sp => new CallWriteStore(Path.Combine(ApplicationData.Current.LocalFolder.Path, "Integrations", "call-writes.json")))
++                .AddSingleton(sp => new HubSpotCallSink(sp.GetRequiredService<IHubSpotHttp>(), sp.GetRequiredService<IHubSpotCredentialStore>(), sp.GetRequiredService<CallWriteStore>()))
++                .AddSingleton(sp => new HubSpotContactLookup(sp.GetRequiredService<IHubSpotHttp>(), sp.GetRequiredService<IHubSpotCredentialStore>()))
++                .AddSingleton(sp => new CallWriteService(sp.GetRequiredService<CallOutbox>(), sp.GetRequiredService<CallWriteStore>(), sp.GetRequiredService<HubSpotCallSink>()))
+ 
+                 // ViewModels
+                 .AddSingleton<MainPageViewModel>()
+diff --git a/src/Sefirah/Platforms/Desktop/ServiceCollectionExtensions.cs b/src/Sefirah/Platforms/Desktop/ServiceCollectionExtensions.cs
+index 02475bf..0e02068 100644
+--- a/src/Sefirah/Platforms/Desktop/ServiceCollectionExtensions.cs
++++ b/src/Sefirah/Platforms/Desktop/ServiceCollectionExtensions.cs
+@@ -22,6 +22,7 @@ public static class ServiceCollectionExtensions
+         services.AddSingleton<IBluetoothPairingService, BluetoothPairingService>();
+         services.AddSingleton<BluetoothPairingService>(sp => (BluetoothPairingService)sp.GetRequiredService<IBluetoothPairingService>());
+         services.AddSingleton<ISystemTrayService, SystemTrayService>();
++        services.AddSingleton<Sefirah.Services.Integrations.HubSpot.IHubSpotCredentialStore, HubSpotCredentialStore>();
+         return services;
+     }
+ }
+diff --git a/src/Sefirah/Platforms/Desktop/Services/HubSpotCredentialStore.cs b/src/Sefirah/Platforms/Desktop/Services/HubSpotCredentialStore.cs
+new file mode 100644
+index 0000000..84a7c07
+--- /dev/null
++++ b/src/Sefirah/Platforms/Desktop/Services/HubSpotCredentialStore.cs
+@@ -0,0 +1,18 @@
++using Sefirah.Services.Integrations.HubSpot;
++
++namespace Sefirah.Platforms.Desktop.Services;
++
++/// <summary>No platform credential store is wired for the desktop (Skia) build, so the HubSpot write stays unavailable there.</summary>
++public sealed class HubSpotCredentialStore : IHubSpotCredentialStore
++{
++    public bool IsSupported => false;
++
++    public HubSpotCredential? Get() => null;
++
++    public void Save(HubSpotCredential credential) =>
++        throw new NotSupportedException("HubSpot credentials can only be stored in the Windows build.");
++
++    public void Clear()
++    {
++    }
++}
+diff --git a/src/Sefirah/Platforms/Windows/ServiceCollectionExtensions.cs b/src/Sefirah/Platforms/Windows/ServiceCollectionExtensions.cs
+index 7aa32e3..7433323 100644
+--- a/src/Sefirah/Platforms/Windows/ServiceCollectionExtensions.cs
++++ b/src/Sefirah/Platforms/Windows/ServiceCollectionExtensions.cs
+@@ -48,6 +48,7 @@ public static class ServiceCollectionExtensions
+         services.AddSingleton<BluetoothRadioManager>();
+         services.AddSingleton<IBluetoothPairingService, BluetoothPairingService>();
+         services.AddSingleton<BluetoothPairingService>(sp => (BluetoothPairingService)sp.GetRequiredService<IBluetoothPairingService>());
++        services.AddSingleton<Sefirah.Services.Integrations.HubSpot.IHubSpotCredentialStore, HubSpotCredentialStore>();
+         return services;
+     }
+ 
+diff --git a/src/Sefirah/Platforms/Windows/Services/HubSpotCredentialStore.cs b/src/Sefirah/Platforms/Windows/Services/HubSpotCredentialStore.cs
+new file mode 100644
+index 0000000..85ae563
+--- /dev/null
++++ b/src/Sefirah/Platforms/Windows/Services/HubSpotCredentialStore.cs
+@@ -0,0 +1,78 @@
++using System.Runtime.InteropServices;
++using Sefirah.Services.Integrations.HubSpot;
++using Windows.Security.Credentials;
++
++namespace Sefirah.Platforms.Windows.Services;
++
++/// <summary>
++/// HubSpot token in the Windows Credential Locker (PasswordVault, per user + app). UserName = portal id, Password = token.
++/// Empty by default, so the HubSpot write is off until the user saves a token in Settings. The token is never logged.
++/// </summary>
++public sealed class HubSpotCredentialStore : IHubSpotCredentialStore
++{
++    private const string Resource = "Sefirah.HubSpot";
++    private readonly object sync = new();
++    private bool loaded;
++    private HubSpotCredential? cached;
++
++    public bool IsSupported => true;
++
++    public HubSpotCredential? Get()
++    {
++        lock (sync)
++        {
++            if (loaded)
++                return cached;
++            try
++            {
++                var stored = new PasswordVault().FindAllByResource(Resource).FirstOrDefault();
++                if (stored is not null)
++                {
++                    stored.RetrievePassword();
++                    cached = new HubSpotCredential(stored.UserName, stored.Password);
++                }
++            }
++            catch (COMException)
++            {
++                cached = null; // FindAllByResource throws when nothing is stored
++            }
++            loaded = true;
++            return cached;
++        }
++    }
++
++    public void Save(HubSpotCredential credential)
++    {
++        lock (sync)
++        {
++            RemoveAll();
++            new PasswordVault().Add(new PasswordCredential(Resource, credential.PortalId, credential.AccessToken));
++            cached = credential;
++            loaded = true;
++        }
++    }
++
++    public void Clear()
++    {
++        lock (sync)
++        {
++            RemoveAll();
++            cached = null;
++            loaded = true;
++        }
++    }
++
++    private static void RemoveAll()
++    {
++        var vault = new PasswordVault();
++        try
++        {
++            foreach (var credential in vault.FindAllByResource(Resource))
++                vault.Remove(credential);
++        }
++        catch (COMException)
++        {
++            // nothing stored
++        }
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/CallOutbox.cs b/src/Sefirah/Services/Integrations/CallOutbox.cs
+index dfb5efc..35a04d7 100644
+--- a/src/Sefirah/Services/Integrations/CallOutbox.cs
++++ b/src/Sefirah/Services/Integrations/CallOutbox.cs
+@@ -12,9 +12,10 @@ public enum OutboxState { Pending, InFlight, Done, Failed, Unknown }
+ /// <summary>
+ /// Result reported by a sink. <see cref="Unknown"/> means the remote side may or may not have committed
+ /// (timeout, crash, 5xx after write); <see cref="NotFound"/> is only meaningful from reconciliation and
+-/// means the remote side definitely has no record, so a new send is safe.
++/// means the remote side definitely has no record, so a new send is safe. <see cref="Deferred"/> means the remote side
++/// definitely did not commit and asked to try later (rate limit, reconnect needed, not configured): a send stays Pending.
+ /// </summary>
+-public enum SinkOutcome { Delivered, Rejected, Unknown, NotFound }
++public enum SinkOutcome { Delivered, Rejected, Unknown, NotFound, Deferred }
+ 
+ /// <summary><see cref="Expired"/>: a new key for a call that started before the cutoff of an earlier purge. It may have been delivered and purged, so it is not queued again.</summary>
+ public enum EnqueueResult { Added, Unchanged, VersionBumped, Expired }
+@@ -116,6 +117,28 @@ public sealed class CallOutbox
+         }
+     }
+ 
++    /// <summary>
++    /// Sets a Failed entry back to Pending after the user explicitly confirmed a corrected draft. Failed means the sink
++    /// definitely did not commit, so one new send is safe. Returns false when the entry is missing or not Failed.
++    /// </summary>
++    public async Task<bool> RequeueFailedAsync(string durableKey)
++    {
++        await gate.WaitAsync().ConfigureAwait(false);
++        try
++        {
++            EnsureLoaded();
++            if (!entries.TryGetValue(durableKey, out var entry) || entry.State != OutboxState.Failed)
++                return false;
++            entries[durableKey] = entry with { State = OutboxState.Pending, UpdatedUtc = time.GetUtcNow(), LastError = "Reconfirmed" };
++            Save();
++            return true;
++        }
++        finally
++        {
++            gate.Release();
++        }
++    }
++
+     /// <summary>
+     /// One pass: Unknown entries are reconciled, Pending entries are sent once. Failed entries are not retried
+     /// automatically. A send that throws or times out becomes Unknown (it may have been committed remotely).
+@@ -158,9 +181,12 @@ public sealed class CallOutbox
+                     {
+                         SinkOutcome.Delivered => OutboxState.Done,
+                         SinkOutcome.Rejected => OutboxState.Failed,
++                        SinkOutcome.Deferred => OutboxState.Pending,
+                         _ => OutboxState.Unknown
+                     };
+-                    entries[key] = inFlight with { State = state, UpdatedUtc = time.GetUtcNow(), LastError = error };
++                    // Deferred = definitely not committed, so this version was not handed over after all.
++                    var sentVersion = outcome == SinkOutcome.Deferred ? entry.SentVersion : inFlight.SentVersion;
++                    entries[key] = inFlight with { State = state, UpdatedUtc = time.GetUtcNow(), LastError = error, SentVersion = sentVersion };
+                     Save();
+                 }
+             }
+diff --git a/src/Sefirah/Services/Integrations/CallWriteDraft.cs b/src/Sefirah/Services/Integrations/CallWriteDraft.cs
+new file mode 100644
+index 0000000..5a372dc
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/CallWriteDraft.cs
+@@ -0,0 +1,85 @@
++using Sefirah.Data.Models;
++
++namespace Sefirah.Services.Integrations;
++
++/// <summary>Business result of a call. Always chosen by a person; never derived from duration or call type.</summary>
++public enum CallBusinessOutcome { NotReached, Talked, Meeting, NotInterested, Other }
++
++public enum CrmObjectType { Contact, Company, Deal }
++
++/// <summary>CRM record a call is associated with: portal + object type + object id (F08 identity). DisplayName is UI-only.</summary>
++public sealed record CrmTarget(string PortalId, CrmObjectType ObjectType, string ObjectId, string DisplayName);
++
++/// <summary>What the user saw and explicitly confirmed. Only a confirmation can be written to a CRM.</summary>
++public sealed record CallWriteConfirmation(CallEvent Event, CrmTarget Target, CallBusinessOutcome Outcome, string Note, DateTimeOffset ConfirmedUtc);
++
++public static class CallBusinessOutcomeText
++{
++    public static string ToCzech(CallBusinessOutcome outcome) => outcome switch
++    {
++        CallBusinessOutcome.NotReached => "Nedovoláno",
++        CallBusinessOutcome.Talked => "Mluvili jsme",
++        CallBusinessOutcome.Meeting => "Domluvena schůzka",
++        CallBusinessOutcome.NotInterested => "Bez zájmu",
++        _ => "Jiný výsledek"
++    };
++}
++
++/// <summary>
++/// Editable post-call draft (F10). Starts without an outcome; the association target is preselected only when it is unambiguous
++/// (explicit dial context, or exactly one CRM match for the number). Nothing is written until <see cref="Confirm"/> succeeds.
++/// </summary>
++public sealed class CallWriteDraft
++{
++    private CallWriteDraft(CallEvent callEvent, IReadOnlyList<CrmTarget> candidates, CrmTarget? dialContext)
++    {
++        Event = callEvent;
++        Candidates = dialContext is null || candidates.Contains(dialContext) ? candidates : [dialContext, .. candidates];
++        DialContext = dialContext;
++        SelectedTarget = dialContext ?? (candidates.Count == 1 ? candidates[0] : null);
++    }
++
++    public CallEvent Event { get; }
++
++    /// <summary>Every record the target may be chosen from (dial context first, then phone matches).</summary>
++    public IReadOnlyList<CrmTarget> Candidates { get; }
++
++    public CrmTarget? DialContext { get; }
++
++    public CrmTarget? SelectedTarget { get; set; }
++
++    public CallBusinessOutcome? Outcome { get; set; }
++
++    public string Note { get; set; } = string.Empty;
++
++    public static CallWriteDraft Create(CallEvent callEvent, IReadOnlyList<CrmTarget> phoneMatches, CrmTarget? dialContext = null) =>
++        new(callEvent, phoneMatches, dialContext);
++
++    /// <summary>True when several records share the number and the user has not picked one.</summary>
++    public bool RequiresTargetChoice => SelectedTarget is null && Candidates.Count > 1;
++
++    /// <summary>Czech reason why the draft cannot be confirmed yet; null when it can.</summary>
++    public string? ValidationError
++    {
++        get
++        {
++            if (Candidates.Count == 0)
++                return "K číslu nebyl v CRM nalezen žádný záznam.";
++            if (SelectedTarget is null)
++                return "Vyberte záznam, ke kterému se hovor zapíše.";
++            if (!Candidates.Contains(SelectedTarget))
++                return "Vybraný záznam není mezi nalezenými.";
++            if (Outcome is null)
++                return "Vyberte výsledek hovoru.";
++            return null;
++        }
++    }
++
++    /// <summary>Freezes the draft as the user's explicit confirmation. Throws <see cref="InvalidOperationException"/> when incomplete.</summary>
++    public CallWriteConfirmation Confirm(DateTimeOffset nowUtc)
++    {
++        if (ValidationError is { } error)
++            throw new InvalidOperationException(error);
++        return new CallWriteConfirmation(Event, SelectedTarget!, Outcome!.Value, (Note ?? string.Empty).Trim(), nowUtc);
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/CallWriteService.cs b/src/Sefirah/Services/Integrations/CallWriteService.cs
+new file mode 100644
+index 0000000..d9d8f1e
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/CallWriteService.cs
+@@ -0,0 +1,71 @@
++using Sefirah.Utils;
++
++namespace Sefirah.Services.Integrations;
++
++/// <summary>The call started before the cutoff of an earlier retention purge, so it is not queued (it may have been written and purged).</summary>
++public sealed class CallWriteExpiredException()
++    : InvalidOperationException("Hovor je starší než nastavená retence historie, do HubSpotu se nezapíše.");
++
++/// <summary>
++/// The only path from a post-call draft to a CRM write (F10): the user's confirmation is stored first, then the call is queued in
++/// the durable <see cref="CallOutbox"/> and processed once. A call that already has a confirmation keeps it (no silent rewrite of
++/// what the user approved); the outbox then only finishes or reconciles the earlier write. The one exception is a write HubSpot
++/// definitively rejected (Failed, no remote id): the user may correct the draft and confirm it again, which sends it once more.
++/// </summary>
++public sealed class CallWriteService(CallOutbox outbox, CallWriteStore store, ICallEventSink sink, TimeProvider? timeProvider = null)
++{
++    private readonly TimeProvider time = timeProvider ?? TimeProvider.System;
++
++    public CallWriteRecord? Get(string durableKey) => store.Get(durableKey);
++
++    /// <summary>True when the stored write was rejected by HubSpot and never created, so a corrected draft may replace it.</summary>
++    public bool CanReconfirm(string durableKey) =>
++        GetOutboxEntry(durableKey)?.State == OutboxState.Failed && store.Get(durableKey)?.RemoteCallId is null;
++
++    /// <summary>
++    /// Returns the outbox state of the call after one processing pass (Done when it was written earlier and purged from the outbox).
++    /// Throws <see cref="InvalidOperationException"/> while the draft is incomplete and <see cref="CallWriteExpiredException"/> for
++    /// a call older than an earlier retention purge; in both cases nothing is stored or sent.
++    /// </summary>
++    public async Task<OutboxState?> ConfirmAndSendAsync(CallWriteDraft draft, CancellationToken cancellationToken)
++    {
++        var key = draft.Event.DurableKey;
++        var existing = store.Get(key);
++        var reconfirm = existing is not null && CanReconfirm(key);
++        if (existing is null || reconfirm)
++            store.SaveConfirmation(draft.Confirm(time.GetUtcNow())); // throws while the draft is incomplete: nothing is queued
++
++        if (await outbox.EnqueueAsync(draft.Event).ConfigureAwait(false) == EnqueueResult.Expired)
++        {
++            if (store.Get(key)?.RemoteCallId is not null)
++                return OutboxState.Done; // written earlier, then purged by retention
++            store.RemoveUnsent(key);
++            throw new CallWriteExpiredException();
++        }
++        if (existing is null || reconfirm)
++            await outbox.RequeueFailedAsync(key).ConfigureAwait(false); // a fresh confirmation for a definitively rejected entry
++        await outbox.ProcessAsync(sink, cancellationToken).ConfigureAwait(false);
++        return GetEffectiveState(key);
++    }
++
++    /// <summary>Outbox state and last error of a call, for the UI.</summary>
++    public OutboxEntry? GetOutboxEntry(string durableKey) => outbox.Snapshot().FirstOrDefault(e => e.Event.DurableKey == durableKey);
++
++    /// <summary>Outbox state, or Done for a written call no longer in the outbox; null when it is not queued.</summary>
++    public OutboxState? GetEffectiveState(string durableKey) =>
++        GetOutboxEntry(durableKey)?.State ?? (store.Get(durableKey)?.RemoteCallId is not null ? OutboxState.Done : null);
++
++    /// <summary>
++    /// Retention (F15) for <c>call-writes.json</c>: run after <see cref="CallOutbox.PurgeDoneAsync"/>. Confirmations of calls that
++    /// are no longer queued and started before now - <paramref name="retentionDays"/> lose number, name and note (written calls keep
++    /// only the remote id as a duplicate guard; unsent ones are removed). 0 or an unsupported value keeps everything.
++    /// </summary>
++    public int PurgeConfirmations(int retentionDays)
++    {
++        retentionDays = ExportRetention.Normalize(retentionDays);
++        if (retentionDays <= 0)
++            return 0;
++        var queued = outbox.Snapshot().Select(e => e.Event.DurableKey).ToHashSet(StringComparer.Ordinal);
++        return store.PurgeBefore(time.GetUtcNow().AddDays(-retentionDays), queued);
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/CallWriteStore.cs b/src/Sefirah/Services/Integrations/CallWriteStore.cs
+new file mode 100644
+index 0000000..5f59107
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/CallWriteStore.cs
+@@ -0,0 +1,141 @@
++using System.Text.Json;
++using System.Text.Json.Serialization;
++
++namespace Sefirah.Services.Integrations;
++
++/// <param name="RemoteCallId">CRM engagement id once known (created or found by reconciliation); later versions update it.</param>
++/// <param name="LastCreateAttemptUtc">Written before every create request, so reconciliation knows a create may be in the remote search index lag window.</param>
++public sealed record CallWriteRecord(string DurableKey, CallWriteConfirmation Confirmation, string? RemoteCallId, DateTimeOffset? LastCreateAttemptUtc);
++
++/// <summary>The confirmation file exists but cannot be read (corrupt JSON, locked, no access). It is never overwritten.</summary>
++public sealed class CallWriteStoreException(Exception inner)
++    : Exception("Call write confirmations could not be read (" + inner.GetType().Name + ").", inner);
++
++/// <summary>
++/// Durable per-call confirmations and remote engagement ids, keyed by <see cref="Sefirah.Data.Models.CallEvent.DurableKey"/>.
++/// JSON file, atomic replace on every change (same approach as <see cref="CallOutbox"/>). Holds phone numbers and notes,
++/// so it lives in the app's LocalState; never tokens.
++/// </summary>
++public sealed class CallWriteStore
++{
++    private static readonly JsonSerializerOptions JsonOptions = new()
++    {
++        WriteIndented = true,
++        Converters = { new JsonStringEnumConverter() }
++    };
++
++    private readonly string filePath;
++    private readonly object sync = new();
++    private Dictionary<string, CallWriteRecord>? records;
++
++    public CallWriteStore(string filePath) => this.filePath = filePath;
++
++    public CallWriteRecord? Get(string durableKey)
++    {
++        lock (sync)
++            return Load().GetValueOrDefault(durableKey);
++    }
++
++    /// <summary>Stores a new confirmation. An existing record keeps its remote id and create timestamp.</summary>
++    public CallWriteRecord SaveConfirmation(CallWriteConfirmation confirmation)
++    {
++        lock (sync)
++        {
++            var all = Load();
++            var key = confirmation.Event.DurableKey;
++            var record = all.TryGetValue(key, out var existing)
++                ? existing with { Confirmation = confirmation }
++                : new CallWriteRecord(key, confirmation, null, null);
++            all[key] = record;
++            Save(all);
++            return record;
++        }
++    }
++
++    /// <summary>
++    /// Retention (F15): removes records not in <paramref name="keep"/> whose call started before <paramref name="cutoffUtc"/>.
++    /// A record with a remote id stays as a tombstone without number, name or note, so the call is never created twice.
++    /// </summary>
++    public int PurgeBefore(DateTimeOffset cutoffUtc, IReadOnlySet<string> keep)
++    {
++        lock (sync)
++        {
++            var all = Load();
++            var changed = 0;
++            foreach (var record in all.Values.ToList())
++            {
++                var c = record.Confirmation;
++                if (keep.Contains(record.DurableKey) || c.Event.StartUtc >= cutoffUtc || c.ConfirmedUtc >= cutoffUtc)
++                    continue;
++                if (record.RemoteCallId is null)
++                    all.Remove(record.DurableKey);
++                else if (c.Event.Number.Length > 0 || c.Target.DisplayName.Length > 0 || c.Note.Length > 0)
++                    all[record.DurableKey] = record with
++                    {
++                        Confirmation = c with { Event = c.Event with { Number = string.Empty }, Target = c.Target with { DisplayName = string.Empty }, Note = string.Empty }
++                    };
++                else
++                    continue;
++                changed++;
++            }
++            if (changed > 0)
++                Save(all);
++            return changed;
++        }
++    }
++
++    /// <summary>Drops a confirmation that was never sent (no remote id, no create attempt).</summary>
++    public void RemoveUnsent(string durableKey)
++    {
++        lock (sync)
++        {
++            var all = Load();
++            if (all.TryGetValue(durableKey, out var record) && record.RemoteCallId is null && record.LastCreateAttemptUtc is null)
++            {
++                all.Remove(durableKey);
++                Save(all);
++            }
++        }
++    }
++
++    public void Update(CallWriteRecord record)
++    {
++        lock (sync)
++        {
++            var all = Load();
++            all[record.DurableKey] = record;
++            Save(all);
++        }
++    }
++
++    private Dictionary<string, CallWriteRecord> Load()
++    {
++        if (records is not null)
++            return records;
++        var loaded = new Dictionary<string, CallWriteRecord>(StringComparer.Ordinal);
++        if (File.Exists(filePath))
++        {
++            // A corrupt or locked file throws here: never overwrite confirmations we could not read. Retried on the next call.
++            List<CallWriteRecord> list;
++            try
++            {
++                list = JsonSerializer.Deserialize<List<CallWriteRecord>>(File.ReadAllText(filePath), JsonOptions) ?? [];
++            }
++            catch (Exception ex) when (ex is JsonException or NotSupportedException or IOException or UnauthorizedAccessException)
++            {
++                throw new CallWriteStoreException(ex);
++            }
++            foreach (var record in list)
++                loaded[record.DurableKey] = record;
++        }
++        return records = loaded;
++    }
++
++    private void Save(Dictionary<string, CallWriteRecord> all)
++    {
++        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
++        var temp = filePath + ".tmp";
++        File.WriteAllText(temp, JsonSerializer.Serialize(all.Values.ToList(), JsonOptions));
++        File.Move(temp, filePath, overwrite: true);
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/CompassNoteFormatter.cs b/src/Sefirah/Services/Integrations/CompassNoteFormatter.cs
+new file mode 100644
+index 0000000..918e1ab
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/CompassNoteFormatter.cs
+@@ -0,0 +1,79 @@
++using System.Globalization;
++using Sefirah.Data.Models;
++
++namespace Sefirah.Services.Integrations;
++
++/// <param name="StartLocal">Call start in the time zone the user reads the note in.</param>
++/// <param name="Outcome">Chosen by the user; null = not chosen yet (never guessed from duration).</param>
++public sealed record CompassNoteInput(
++    string? ContactName,
++    string? Company,
++    CallDirection Direction,
++    DateTimeOffset StartLocal,
++    long DurationSeconds,
++    CallBusinessOutcome? Outcome,
++    string? Note);
++
++/// <summary>
++/// F11: ready-to-paste text for Compass "Zapsat kontakt" plus a link to open Compass. Compass has no documented write API,
++/// so Sefirah only copies the text and opens the link; the user writes the record in Compass.
++/// </summary>
++public static class CompassNoteFormatter
++{
++    public const string CompassHost = "compass.basetools.cz";
++    private static readonly Uri DefaultLink = new("https://" + CompassHost + "/");
++
++    public static string Format(CompassNoteInput input)
++    {
++        var lines = new List<string>
++        {
++            $"Hovor – {(input.Direction == CallDirection.Outgoing ? "odchozí" : "příchozí")}, " +
++            $"{input.StartLocal.ToString("d. M. yyyy H:mm", CultureInfo.InvariantCulture)}, délka {FormatDuration(input.DurationSeconds)}"
++        };
++
++        var name = input.ContactName?.Trim();
++        var company = input.Company?.Trim();
++        var contact = (string.IsNullOrEmpty(name), string.IsNullOrEmpty(company)) switch
++        {
++            (false, false) => $"{name} ({company})",
++            (false, true) => name,
++            (true, false) => company,
++            _ => null
++        };
++        if (contact is not null)
++            lines.Add("Kontakt: " + contact);
++
++        lines.Add("Výsledek: " + (input.Outcome is { } outcome ? CallBusinessOutcomeText.ToCzech(outcome) : "nevybrán"));
++
++        var note = input.Note?.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
++        if (!string.IsNullOrEmpty(note))
++            lines.Add("Poznámka: " + note);
++
++        return string.Join('\n', lines);
++    }
++
++    /// <summary>
++    /// Link to open after copying. Only an https URL on the Compass host (no user info, default port) is kept; anything else falls
++    /// back to the Compass home page. The record URL format of Compass is not documented, so callers pass a URL they already have.
++    /// </summary>
++    public static Uri GetLink(string? recordUrl)
++    {
++        if (Uri.TryCreate(recordUrl, UriKind.Absolute, out var uri)
++            && uri.Scheme == Uri.UriSchemeHttps
++            && string.Equals(uri.Host, CompassHost, StringComparison.OrdinalIgnoreCase)
++            && uri.IsDefaultPort
++            && string.IsNullOrEmpty(uri.UserInfo))
++            return uri;
++        return DefaultLink;
++    }
++
++    private static string FormatDuration(long seconds)
++    {
++        if (seconds < 60)
++            return $"{Math.Max(seconds, 0)} s";
++        var ts = TimeSpan.FromSeconds(seconds);
++        return ts.TotalHours >= 1
++            ? $"{(int)ts.TotalHours} h {ts.Minutes} min {ts.Seconds} s"
++            : $"{ts.Minutes} min {ts.Seconds} s";
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/HubSpot/HttpClientHubSpotHttp.cs b/src/Sefirah/Services/Integrations/HubSpot/HttpClientHubSpotHttp.cs
+new file mode 100644
+index 0000000..d2dd081
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/HubSpot/HttpClientHubSpotHttp.cs
+@@ -0,0 +1,30 @@
++using System.Net.Http;
++using System.Net.Http.Headers;
++using System.Text;
++
++namespace Sefirah.Services.Integrations.HubSpot;
++
++/// <summary>Production <see cref="IHubSpotHttp"/> over https://api.hubapi.com. Logs nothing (token and bodies stay out of logs).</summary>
++public sealed class HttpClientHubSpotHttp : IHubSpotHttp
++{
++    private static readonly Uri BaseAddress = new("https://api.hubapi.com");
++    private readonly HttpClient client = new() { BaseAddress = BaseAddress, Timeout = TimeSpan.FromSeconds(30) };
++
++    public async Task<HubSpotHttpResponse> SendAsync(HttpMethod method, string path, string? jsonBody, string accessToken, CancellationToken cancellationToken)
++    {
++        using var request = new HttpRequestMessage(method, path);
++        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
++        if (jsonBody is not null)
++            request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
++
++        using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
++        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
++        var retryAfter = response.Headers.RetryAfter switch
++        {
++            { Delta: { } delta } => delta,
++            { Date: { } date } => date - DateTimeOffset.UtcNow,
++            _ => (TimeSpan?)null
++        };
++        return new HubSpotHttpResponse((int)response.StatusCode, body, retryAfter);
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/HubSpot/HubSpotAccountVerifier.cs b/src/Sefirah/Services/Integrations/HubSpot/HubSpotAccountVerifier.cs
+new file mode 100644
+index 0000000..c101778
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/HubSpot/HubSpotAccountVerifier.cs
+@@ -0,0 +1,69 @@
++using System.Globalization;
++using System.Net.Http;
++using System.Text.Json;
++
++namespace Sefirah.Services.Integrations.HubSpot;
++
++public sealed record HubSpotSaveResult(bool Saved, string Message);
++
++/// <summary>
++/// Saving HubSpot credentials: the portal id is read from HubSpot for the token (read-only <c>GET /account-info/v3/details</c>),
++/// never taken from user input, so the "target portal must match the token's portal" guard in <see cref="HubSpotCallSink"/>
++/// compares against a verified value. A typed portal id is optional and must match. Nothing is saved when verification fails.
++/// </summary>
++public static class HubSpotAccountVerifier
++{
++    public const string AccountInfoPath = "/account-info/v3/details";
++
++    public static async Task<HubSpotSaveResult> VerifyAndSaveAsync(IHubSpotHttp http, IHubSpotCredentialStore store, string? typedPortalId,
++        string token, CancellationToken cancellationToken)
++    {
++        token = token.Trim();
++        typedPortalId = typedPortalId?.Trim() ?? string.Empty;
++        if (token.Length == 0 || (typedPortalId.Length > 0 && !typedPortalId.All(char.IsAsciiDigit)))
++            return new(false, "Zadejte token (Portal ID je nepovinné, jen číslice).");
++
++        string? portalId;
++        try
++        {
++            var response = await http.SendAsync(HttpMethod.Get, AccountInfoPath, null, token, cancellationToken).ConfigureAwait(false);
++            if (response.StatusCode is 401 or 403)
++                return new(false, "HubSpot token odmítl. Nic se neuložilo.");
++            if (response.StatusCode is < 200 or >= 300)
++                return new(false, $"Portál se nepodařilo ověřit (HTTP {response.StatusCode}). Nic se neuložilo.");
++            portalId = ReadPortalId(response.Body);
++        }
++        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
++        {
++            return new(false, "HubSpot teď není dostupný, portál nelze ověřit. Nic se neuložilo.");
++        }
++
++        if (portalId is null)
++            return new(false, "HubSpot nevrátil číslo portálu. Nic se neuložilo.");
++        if (typedPortalId.Length > 0 && typedPortalId != portalId)
++            return new(false, $"Token patří k portálu {portalId}, ne {typedPortalId}. Nic se neuložilo.");
++
++        store.Save(new HubSpotCredential(portalId, token));
++        return new(true, $"Ověřeno: token patří k portálu {portalId}.");
++    }
++
++    private static string? ReadPortalId(string body)
++    {
++        try
++        {
++            using var doc = JsonDocument.Parse(body);
++            if (!doc.RootElement.TryGetProperty("portalId", out var id))
++                return null;
++            return id.ValueKind switch
++            {
++                JsonValueKind.Number when id.TryGetInt64(out var n) && n > 0 => n.ToString(CultureInfo.InvariantCulture),
++                JsonValueKind.String when id.GetString() is { Length: > 0 } s && s.All(char.IsAsciiDigit) => s,
++                _ => null
++            };
++        }
++        catch (JsonException)
++        {
++            return null;
++        }
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/HubSpot/HubSpotCallSink.cs b/src/Sefirah/Services/Integrations/HubSpot/HubSpotCallSink.cs
+new file mode 100644
+index 0000000..908e066
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/HubSpot/HubSpotCallSink.cs
+@@ -0,0 +1,247 @@
++using System.Net.Http;
++using System.Globalization;
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json;
++using Sefirah.Data.Models;
++
++namespace Sefirah.Services.Integrations.HubSpot;
++
++/// <summary>
++/// Writes a user-confirmed call outcome to HubSpot as a Call engagement (CRM Calls API v3) associated with the confirmed
++/// contact/company/deal (F10). It never writes anything without a <see cref="CallWriteConfirmation"/> in the store.
++/// <para>Idempotency: the remote engagement id is persisted per durable key; later versions are PATCHed. A create with an unknown
++/// result is never re-POSTed: <see cref="ReconcileAsync"/> searches for our marker token in <c>hs_call_body</c>, and a miss is only
++/// trusted after <see cref="SearchIndexGrace"/> (search indexing lag). 401 = reconnect needed, 429 = wait Retry-After, both keep the
++/// entry Pending (<see cref="SinkOutcome.Deferred"/>); 5xx or a transport failure after a create = Unknown (reconcile).</para>
++/// </summary>
++public sealed class HubSpotCallSink(IHubSpotHttp http, IHubSpotCredentialStore credentials, CallWriteStore store, TimeProvider? timeProvider = null) : ICallEventSink
++{
++    public const string CallsPath = "/crm/v3/objects/calls";
++    public static readonly TimeSpan SearchIndexGrace = TimeSpan.FromMinutes(10);
++    private static readonly TimeSpan DefaultRetryAfter = TimeSpan.FromSeconds(10);
++
++    private readonly TimeProvider time = timeProvider ?? TimeProvider.System;
++    private string? rejectedToken;
++    private DateTimeOffset retryNotBefore = DateTimeOffset.MinValue;
++
++    public HubSpotConnectionState State
++    {
++        get
++        {
++            var credential = credentials.Get();
++            if (credential is null)
++                return HubSpotConnectionState.NotConfigured;
++            return rejectedToken is not null && rejectedToken == credential.AccessToken
++                ? HubSpotConnectionState.NeedsReconnect
++                : HubSpotConnectionState.Ready;
++        }
++    }
++
++    /// <summary>A read (contact lookup) got 401: the saved token is rejected until the user saves a new one.</summary>
++    public void MarkCurrentTokenRejected()
++    {
++        if (credentials.Get() is { AccessToken: { Length: > 0 } token })
++            rejectedToken = token;
++    }
++
++    /// <summary>Opaque per-call token (no phone number or device data) stored in the call body and used to find an uncertain create.</summary>
++    public static string MarkerFor(string durableKey) =>
++        "sefirah" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(durableKey)))[..20].ToLowerInvariant();
++
++    public async Task<SinkOutcome> SendAsync(CallEvent callEvent, CancellationToken cancellationToken)
++    {
++        var record = store.Get(callEvent.DurableKey);
++        if (record is null)
++            return SinkOutcome.Rejected; // not confirmed by the user: never sent
++        if (!TryGetUsableCredential(out var credential))
++            return SinkOutcome.Deferred;
++        if (record.Confirmation.Target.PortalId != credential.PortalId)
++            return SinkOutcome.Rejected;
++        if (time.GetUtcNow() < retryNotBefore)
++            return SinkOutcome.Deferred;
++
++        var properties = BuildProperties(record.Confirmation, callEvent);
++        if (record.RemoteCallId is { } remoteId)
++            return await UpdateAsync(remoteId, properties, credential, cancellationToken).ConfigureAwait(false);
++
++        // Persist the attempt before the request: after a crash or timeout reconciliation knows a create may exist.
++        record = record with { LastCreateAttemptUtc = time.GetUtcNow() };
++        store.Update(record);
++        var body = JsonSerializer.Serialize(new
++        {
++            properties,
++            associations = new[]
++            {
++                new
++                {
++                    to = new { id = record.Confirmation.Target.ObjectId },
++                    types = new[] { new { associationCategory = "HUBSPOT_DEFINED", associationTypeId = AssociationTypeId(record.Confirmation.Target.ObjectType) } }
++                }
++            }
++        });
++        // A timeout or transport failure propagates: the outbox marks the entry Unknown and only reconciles it.
++        var response = await http.SendAsync(HttpMethod.Post, CallsPath, body, credential.AccessToken, cancellationToken).ConfigureAwait(false);
++        if (IsSuccess(response.StatusCode))
++        {
++            if (TryReadId(response.Body) is not { } id)
++                return SinkOutcome.Unknown;
++            store.Update(record with { RemoteCallId = id });
++            return SinkOutcome.Delivered;
++        }
++        return MapFailure(response, credential, createMayHaveCommitted: true);
++    }
++
++    public async Task<SinkOutcome> ReconcileAsync(CallEvent callEvent, CancellationToken cancellationToken)
++    {
++        var record = store.Get(callEvent.DurableKey);
++        if (record is null)
++            return SinkOutcome.NotFound; // nothing is ever created without a confirmation
++        if (record.RemoteCallId is not null)
++            return SinkOutcome.Delivered;
++        if (record.LastCreateAttemptUtc is null)
++            return SinkOutcome.NotFound;
++        if (!TryGetUsableCredential(out var credential) || record.Confirmation.Target.PortalId != credential.PortalId
++            || time.GetUtcNow() < retryNotBefore)
++            return SinkOutcome.Unknown;
++
++        var marker = MarkerFor(callEvent.DurableKey);
++        var body = JsonSerializer.Serialize(new
++        {
++            filterGroups = new[] { new { filters = new[] { new { propertyName = "hs_call_body", @operator = "CONTAINS_TOKEN", value = marker } } } },
++            properties = new[] { "hs_call_body" },
++            limit = 10
++        });
++        var response = await http.SendAsync(HttpMethod.Post, CallsPath + "/search", body, credential.AccessToken, cancellationToken).ConfigureAwait(false);
++        if (!IsSuccess(response.StatusCode))
++        {
++            MapFailure(response, credential, createMayHaveCommitted: true);
++            return SinkOutcome.Unknown;
++        }
++
++        var ids = ReadMatchingIds(response.Body, marker);
++        if (ids.Count > 0)
++        {
++            // Several matches can only come from earlier duplicates; keep the oldest id and leave the others for the user.
++            store.Update(record with { RemoteCallId = ids.OrderBy(i => i.Length).ThenBy(i => i, StringComparer.Ordinal).First() });
++            return SinkOutcome.Delivered;
++        }
++        return time.GetUtcNow() - record.LastCreateAttemptUtc.Value < SearchIndexGrace ? SinkOutcome.Unknown : SinkOutcome.NotFound;
++    }
++
++    private async Task<SinkOutcome> UpdateAsync(string remoteId, Dictionary<string, string> properties, HubSpotCredential credential, CancellationToken cancellationToken)
++    {
++        HubSpotHttpResponse response;
++        try
++        {
++            response = await http.SendAsync(HttpMethod.Patch, $"{CallsPath}/{Uri.EscapeDataString(remoteId)}",
++                JsonSerializer.Serialize(new { properties }), credential.AccessToken, cancellationToken).ConfigureAwait(false);
++        }
++        catch (Exception ex) when (ex is HttpRequestException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
++        {
++            return SinkOutcome.Deferred; // an update of a known id is idempotent, so it can simply be sent again later
++        }
++        return IsSuccess(response.StatusCode) ? SinkOutcome.Delivered : MapFailure(response, credential, createMayHaveCommitted: false);
++    }
++
++    private SinkOutcome MapFailure(HubSpotHttpResponse response, HubSpotCredential credential, bool createMayHaveCommitted)
++    {
++        switch (response.StatusCode)
++        {
++            case 401:
++                rejectedToken = credential.AccessToken;
++                return SinkOutcome.Deferred;
++            case 429:
++                retryNotBefore = time.GetUtcNow() + (response.RetryAfter ?? DefaultRetryAfter);
++                return SinkOutcome.Deferred;
++            case >= 500:
++                return createMayHaveCommitted ? SinkOutcome.Unknown : SinkOutcome.Deferred;
++            default:
++                return SinkOutcome.Rejected; // 400 validation, 403 missing scope, 404 deleted record: needs a person
++        }
++    }
++
++    private bool TryGetUsableCredential(out HubSpotCredential credential)
++    {
++        credential = credentials.Get()!;
++        if (credential is null || string.IsNullOrWhiteSpace(credential.AccessToken) || string.IsNullOrWhiteSpace(credential.PortalId))
++            return false;
++        if (rejectedToken is not null && rejectedToken != credential.AccessToken)
++            rejectedToken = null; // the user reconnected with a new token
++        return rejectedToken is null;
++    }
++
++    internal static Dictionary<string, string> BuildProperties(CallWriteConfirmation confirmation, CallEvent callEvent)
++    {
++        var outgoing = callEvent.Direction == CallDirection.Outgoing;
++        var outcome = CallBusinessOutcomeText.ToCzech(confirmation.Outcome);
++        var lines = new List<string>
++        {
++            "Výsledek: " + outcome,
++            "Technický stav: " + callEvent.TechnicalState
++        };
++        if (!string.IsNullOrWhiteSpace(confirmation.Note))
++            lines.Add("Poznámka: " + confirmation.Note.Replace("\r\n", "\n"));
++        lines.Add("Sefirah ID: " + MarkerFor(callEvent.DurableKey));
++
++        var properties = new Dictionary<string, string>
++        {
++            ["hs_timestamp"] = callEvent.StartUtc.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
++            ["hs_call_title"] = "Hovor (Sefirah) – " + outcome,
++            ["hs_call_body"] = string.Join("<br>", lines.Select(EscapeHtml)).Replace("\n", "<br>"),
++            ["hs_call_direction"] = outgoing ? "OUTBOUND" : "INBOUND",
++            ["hs_call_duration"] = (callEvent.DurationSeconds * 1000).ToString(CultureInfo.InvariantCulture)
++        };
++        properties[outgoing ? "hs_call_to_number" : "hs_call_from_number"] = callEvent.Number;
++        return properties;
++    }
++
++    /// <summary>HubSpot-defined association types for call -> contact/company/deal (Calls API guide).</summary>
++    internal static int AssociationTypeId(CrmObjectType type) => type switch
++    {
++        CrmObjectType.Contact => 194,
++        CrmObjectType.Company => 182,
++        CrmObjectType.Deal => 206,
++        _ => throw new ArgumentOutOfRangeException(nameof(type))
++    };
++
++    private static string EscapeHtml(string text) => text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
++
++    private static bool IsSuccess(int statusCode) => statusCode is >= 200 and < 300;
++
++    private static string? TryReadId(string body)
++    {
++        try
++        {
++            using var doc = JsonDocument.Parse(body);
++            return doc.RootElement.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
++        }
++        catch (JsonException)
++        {
++            return null;
++        }
++    }
++
++    private static List<string> ReadMatchingIds(string body, string marker)
++    {
++        var ids = new List<string>();
++        try
++        {
++            using var doc = JsonDocument.Parse(body);
++            if (!doc.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
++                return ids;
++            foreach (var result in results.EnumerateArray())
++            {
++                // Double-check the token: CONTAINS_TOKEN matching is HubSpot's, the marker must really be in the body.
++                if (result.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
++                    && result.TryGetProperty("properties", out var props) && props.TryGetProperty("hs_call_body", out var callBody)
++                    && callBody.ValueKind == JsonValueKind.String && callBody.GetString()!.Contains(marker, StringComparison.Ordinal))
++                    ids.Add(id.GetString()!);
++            }
++        }
++        catch (JsonException)
++        {
++        }
++        return ids;
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs b/src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs
+new file mode 100644
+index 0000000..6d4515f
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/HubSpot/HubSpotContactLookup.cs
+@@ -0,0 +1,64 @@
++using System.Net.Http;
++using System.Text.Json;
++
++namespace Sefirah.Services.Integrations.HubSpot;
++
++/// <summary>Thrown when HubSpot answers a read with a non-success status (status code only; the body may contain personal data).</summary>
++public sealed class HubSpotRequestException(int statusCode) : Exception($"HubSpot request failed with status {statusCode}.")
++{
++    public int StatusCode { get; } = statusCode;
++}
++
++/// <summary>
++/// Read-only contact search by phone number for the post-call draft. Returns every match: when several contacts share the number
++/// the draft makes the user pick one. Does nothing until HubSpot is configured.
++/// Matching uses EQ on <c>phone</c>/<c>mobilephone</c>; HubSpot stores numbers as typed, so other formats may not match (to verify in a sandbox portal).
++/// </summary>
++public sealed class HubSpotContactLookup(IHubSpotHttp http, IHubSpotCredentialStore credentials)
++{
++    public async Task<IReadOnlyList<CrmTarget>> FindByPhoneAsync(string number, CancellationToken cancellationToken)
++    {
++        var credential = credentials.Get();
++        if (credential is null || string.IsNullOrWhiteSpace(number))
++            return [];
++
++        var body = JsonSerializer.Serialize(new
++        {
++            filterGroups = new[] { "phone", "mobilephone" }
++                .Select(property => new { filters = new[] { new { propertyName = property, @operator = "EQ", value = number } } })
++                .ToArray(),
++            properties = new[] { "firstname", "lastname", "company" },
++            limit = 20
++        });
++        var response = await http.SendAsync(HttpMethod.Post, "/crm/v3/objects/contacts/search", body, credential.AccessToken, cancellationToken).ConfigureAwait(false);
++        if (response.StatusCode is < 200 or >= 300)
++            throw new HubSpotRequestException(response.StatusCode);
++
++        var targets = new List<CrmTarget>();
++        using var doc = JsonDocument.Parse(response.Body);
++        if (!doc.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
++            return targets;
++        foreach (var result in results.EnumerateArray())
++        {
++            if (!result.TryGetProperty("id", out var idElement) || idElement.GetString() is not { Length: > 0 } id || targets.Any(t => t.ObjectId == id))
++                continue;
++            result.TryGetProperty("properties", out var props);
++            var name = $"{Read(props, "firstname")} {Read(props, "lastname")}".Trim();
++            var company = Read(props, "company");
++            var display = (name, company) switch
++            {
++                ({ Length: > 0 }, { Length: > 0 }) => $"{name} ({company})",
++                ({ Length: > 0 }, _) => name,
++                (_, { Length: > 0 }) => company,
++                _ => "Kontakt " + id
++            };
++            targets.Add(new CrmTarget(credential.PortalId, CrmObjectType.Contact, id, display));
++        }
++        return targets;
++    }
++
++    private static string Read(JsonElement props, string name) =>
++        props.ValueKind == JsonValueKind.Object && props.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
++            ? value.GetString()!.Trim()
++            : string.Empty;
++}
+diff --git a/src/Sefirah/Services/Integrations/HubSpot/HubSpotContracts.cs b/src/Sefirah/Services/Integrations/HubSpot/HubSpotContracts.cs
+new file mode 100644
+index 0000000..b2e476c
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/HubSpot/HubSpotContracts.cs
+@@ -0,0 +1,32 @@
++using System.Net.Http;
++
++namespace Sefirah.Services.Integrations.HubSpot;
++
++/// <summary>Raw HubSpot response. <see cref="RetryAfter"/> is the parsed <c>Retry-After</c> header, if any.</summary>
++public sealed record HubSpotHttpResponse(int StatusCode, string Body, TimeSpan? RetryAfter = null);
++
++/// <summary>
++/// Thin HTTP seam over https://api.hubapi.com so tests can use a fake. Implementations must never log the token or the body
++/// (both may contain secrets or personal data). A timeout or transport failure is thrown, not mapped to a status code.
++/// </summary>
++public interface IHubSpotHttp
++{
++    Task<HubSpotHttpResponse> SendAsync(HttpMethod method, string path, string? jsonBody, string accessToken, CancellationToken cancellationToken);
++}
++
++/// <summary>Private-app or OAuth access token for one portal. <see cref="ToString"/> never prints the token.</summary>
++public sealed record HubSpotCredential(string PortalId, string AccessToken)
++{
++    public override string ToString() => $"HubSpotCredential {{ PortalId = {PortalId}, AccessToken = *** }}";
++}
++
++/// <summary>Platform credential store (Windows: PasswordVault). Empty until the user configures HubSpot, so the feature is off by default.</summary>
++public interface IHubSpotCredentialStore
++{
++    bool IsSupported { get; }
++    HubSpotCredential? Get();
++    void Save(HubSpotCredential credential);
++    void Clear();
++}
++
++public enum HubSpotConnectionState { NotConfigured, Ready, NeedsReconnect }
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.cs b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+index 4b56d54..16d6f74 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+@@ -176,6 +176,15 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+                 {
+                     Logger.Warn("Call outbox retention purge failed", ex);
+                 }
++                try
++                {
++                    // After the outbox purge: confirmations of purged calls lose number, name and note.
++                    Ioc.Default.GetRequiredService<CallWriteService>().PurgeConfirmations(retentionDays);
++                }
++                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CallWriteStoreException)
++                {
++                    Logger.Warn("Call write confirmations retention purge failed", ex);
++                }
+             }
+ 
+             if (!settings.ExportCallLog)
+diff --git a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+index 7a6634f..a626613 100644
+--- a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
++++ b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+@@ -217,6 +217,83 @@ public sealed partial class GeneralViewModel : BaseViewModel
+         }
+     }
+ 
++    // HubSpot call write (F10): off until a token is saved here. The token goes only to the platform credential store.
++    private readonly Sefirah.Services.Integrations.HubSpot.IHubSpotCredentialStore hubSpotCredentials = Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.HubSpot.IHubSpotCredentialStore>();
++
++    public bool HubSpotSupported => hubSpotCredentials.IsSupported;
++
++    private string hubSpotPortalId = string.Empty;
++    public string HubSpotPortalId
++    {
++        get => hubSpotPortalId;
++        set => SetProperty(ref hubSpotPortalId, value?.Trim() ?? string.Empty);
++    }
++
++    private string hubSpotToken = string.Empty;
++    public string HubSpotToken
++    {
++        get => hubSpotToken;
++        set => SetProperty(ref hubSpotToken, value ?? string.Empty);
++    }
++
++    private string? hubSpotMessage;
++    public string HubSpotStatus
++    {
++        get
++        {
++            if (hubSpotMessage is not null)
++                return hubSpotMessage;
++            if (!hubSpotCredentials.IsSupported)
++                return "V této verzi aplikace není zápis do HubSpotu dostupný.";
++            return Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.HubSpot.HubSpotCallSink>().State switch
++            {
++                Sefirah.Services.Integrations.HubSpot.HubSpotConnectionState.Ready => $"Připojeno k portálu {hubSpotCredentials.Get()?.PortalId}. Zápis proběhne jen po potvrzení návrhu u hovoru.",
++                Sefirah.Services.Integrations.HubSpot.HubSpotConnectionState.NeedsReconnect => "HubSpot odmítl token. Zadejte nový.",
++                _ => "Nepřipojeno – zápis hovorů do HubSpotu je vypnutý."
++            };
++        }
++    }
++
++    private bool savingHubSpot;
++
++    // The portal id is read from HubSpot for the token (read-only account-info request); a typed value is only checked against it.
++    public async void SaveHubSpot()
++    {
++        if (savingHubSpot)
++            return;
++        savingHubSpot = true;
++        hubSpotMessage = "Ověřuji token u HubSpotu…";
++        OnPropertyChanged(nameof(HubSpotStatus));
++        var token = HubSpotToken;
++        HubSpotToken = string.Empty;
++        try
++        {
++            var result = await Sefirah.Services.Integrations.HubSpot.HubSpotAccountVerifier.VerifyAndSaveAsync(
++                Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.HubSpot.IHubSpotHttp>(), hubSpotCredentials, HubSpotPortalId, token, CancellationToken.None);
++            hubSpotMessage = result.Saved ? null : result.Message;
++            if (result.Saved)
++                HubSpotPortalId = hubSpotCredentials.Get()?.PortalId ?? string.Empty;
++        }
++        catch (Exception ex)
++        {
++            Logger.LogWarning("HubSpot credential could not be stored ({Error})", ex.GetType().Name); // type only, never the token
++            hubSpotMessage = "Token se nepodařilo uložit.";
++        }
++        finally
++        {
++            savingHubSpot = false;
++            OnPropertyChanged(nameof(HubSpotStatus));
++        }
++    }
++
++    public void DisconnectHubSpot()
++    {
++        hubSpotMessage = null;
++        hubSpotCredentials.Clear();
++        HubSpotToken = string.Empty;
++        OnPropertyChanged(nameof(HubSpotStatus));
++    }
++
+     private LocalDeviceEntity? localDevice;
+ 
+     private string _localDeviceName = string.Empty;
+diff --git a/src/Sefirah/Views/CallsPage.xaml b/src/Sefirah/Views/CallsPage.xaml
+index 00aed76..4f44a67 100644
+--- a/src/Sefirah/Views/CallsPage.xaml
++++ b/src/Sefirah/Views/CallsPage.xaml
+@@ -177,15 +177,29 @@
+                                         Opacity="0.7"
+                                         Visibility="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource InverseBooleanToVisibilityConverter}}"
+                                         Text="{x:Bind FormattedWhen, Mode=OneWay}" />
+-                                    <Button
+-                                        Width="36"
+-                                        Height="36"
+-                                        CornerRadius="18"
+-                                        Click="CallLogItemCallButton_Click"
+-                                        Tag="{x:Bind}"
++                                    <StackPanel
++                                        Orientation="Horizontal"
++                                        Spacing="8"
+                                         Visibility="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}">
+-                                        <FontIcon Glyph="&#xE717;" FontSize="14"/>
+-                                    </Button>
++                                        <!--  F10/F11: post-call draft, nothing is written without confirmation  -->
++                                        <Button
++                                            Width="36"
++                                            Height="36"
++                                            CornerRadius="18"
++                                            Click="CallLogItemWriteButton_Click"
++                                            Tag="{x:Bind}"
++                                            ToolTipService.ToolTip="Zapsat výsledek hovoru">
++                                            <FontIcon Glyph="&#xE70F;" FontSize="14"/>
++                                        </Button>
++                                        <Button
++                                            Width="36"
++                                            Height="36"
++                                            CornerRadius="18"
++                                            Click="CallLogItemCallButton_Click"
++                                            Tag="{x:Bind}">
++                                            <FontIcon Glyph="&#xE717;" FontSize="14"/>
++                                        </Button>
++                                    </StackPanel>
+                                 </StackPanel>
+                             </Grid>
+                         </DataTemplate>
+diff --git a/src/Sefirah/Views/CallsPage.xaml.cs b/src/Sefirah/Views/CallsPage.xaml.cs
+index f5c0ad1..f6e9c07 100644
+--- a/src/Sefirah/Views/CallsPage.xaml.cs
++++ b/src/Sefirah/Views/CallsPage.xaml.cs
+@@ -365,6 +365,34 @@ public sealed partial class CallsPage : Page
+         await ViewModel.DialSelectedCallLogAsync(callLog);
+     }
+ 
++    private bool isOpeningCallWriteDialog;
++
++    private async void CallLogItemWriteButton_Click(object sender, RoutedEventArgs e)
++    {
++        // One dialog at a time: the contact lookup can take a while and WinUI allows only one open ContentDialog.
++        if (isOpeningCallWriteDialog || sender is not Button { Tag: CallLog callLog } button || ViewModel.ActiveDevice is not { } device)
++        {
++            return;
++        }
++        isOpeningCallWriteDialog = true;
++        button.IsEnabled = false;
++        try
++        {
++            var dialog = await Sefirah.Dialogs.CallWriteDialog.CreateAsync(device.Id, callLog);
++            await dialog.ShowAsync();
++        }
++        catch (Exception ex)
++        {
++            // async void: an escaping exception would end the app. Type only; messages may echo personal data.
++            Ioc.Default.GetRequiredService<ILogger>().LogWarning("Call write dialog failed ({Error})", ex.GetType().Name);
++        }
++        finally
++        {
++            button.IsEnabled = true;
++            isOpeningCallWriteDialog = false;
++        }
++    }
++
+     private void DialZeroButton_Click(object sender, RoutedEventArgs e)
+     {
+         if (suppressZeroClick)
+diff --git a/src/Sefirah/Views/Settings/GeneralPage.xaml b/src/Sefirah/Views/Settings/GeneralPage.xaml
+index 9a511aa..e76d4f2 100644
+--- a/src/Sefirah/Views/Settings/GeneralPage.xaml
++++ b/src/Sefirah/Views/Settings/GeneralPage.xaml
+@@ -125,6 +125,21 @@
+                         SelectedItem="{x:Bind ViewModel.SelectedCallLogRetention, Mode=TwoWay}" />
+                 </wuc:SettingsCard>
+ 
++                <!--  HubSpot call write (F10): off until a token is saved; every write needs confirmation at the call  -->
++                <wuc:SettingsCard Description="{x:Bind ViewModel.HubSpotStatus, Mode=OneWay}" Header="HubSpot – zápis výsledku hovoru" IsEnabled="{x:Bind ViewModel.HubSpotSupported}">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE8F1;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <StackPanel MinWidth="240" Spacing="8">
++                        <TextBox PlaceholderText="Portal ID (nepovinné, ověří se u HubSpotu)" Text="{x:Bind ViewModel.HubSpotPortalId, Mode=TwoWay}" />
++                        <PasswordBox PlaceholderText="Token soukromé aplikace" Password="{x:Bind ViewModel.HubSpotToken, Mode=TwoWay}" />
++                        <StackPanel Orientation="Horizontal" Spacing="8">
++                            <Button Content="Uložit" Click="{x:Bind ViewModel.SaveHubSpot}" />
++                            <Button Content="Odpojit" Click="{x:Bind ViewModel.DisconnectHubSpot}" />
++                        </StackPanel>
++                    </StackPanel>
++                </wuc:SettingsCard>
++
+                 <!--  Backdrop material -->
+                 <wuc:SettingsCard Header="{helpers:ResourceString Name=BackdropMaterial}">
+                     <wuc:SettingsCard.HeaderIcon>

@@ -6,11 +6,28 @@
   const LIFETIME_SECONDS = 120; // Sefirah accepts at most 300 s.
   const CLICK_GUARD_MS = 5000; // repeat clicks inside this window are ignored
   const MAX_URI_LENGTH = 2048;
-  const SOURCES = ['hubspot', 'compass', 'tel', 'other'];
+  const SOURCES = ['hubspot', 'compass', 'tel', 'other', 'apollo', 'lusha'];
   const RETURN_HOSTS = {
     hubspot: ['app.hubspot.com', 'app-eu1.hubspot.com'],
     compass: ['compass.basetools.cz'],
   };
+  // F14: off by default. Pages whose already-revealed data may be read once the user turns the option on
+  // (optional host permission). They never get a return URL or CRM identity, so they are not in RETURN_HOSTS.
+  const PAGE_CONTEXT_SITES = {
+    apollo: { hosts: ['app.apollo.io'], adapter: 'src/adapters/apollo.js' },
+    lusha: { hosts: ['dashboard.lusha.com'], adapter: 'src/adapters/lusha.js' },
+  };
+  const PAGE_CONTEXT_ORIGINS = Object.values(PAGE_CONTEXT_SITES).flatMap((site) => site.hosts.map((h) => `https://${h}/*`));
+
+  /** Content scripts the background registers only while the option is on and the host permission is granted. */
+  function pageContextContentScripts() {
+    return Object.entries(PAGE_CONTEXT_SITES).map(([source, site]) => ({
+      id: 'sefirah-page-context-' + source,
+      matches: site.hosts.map((h) => `https://${h}/*`),
+      js: ['src/dialrequest.js', 'src/pagecontext.js', site.adapter, 'src/content.js'],
+      runAt: 'document_idle',
+    }));
+  }
   const HUBSPOT_TYPES = ['contact', 'company', 'deal', '0-1', '0-2', '0-3'];
 
   /** Same rules as Sefirah's tel: parser: ASCII digits, optional leading +, visual separators only. */
@@ -95,13 +112,16 @@
 
   /**
    * Background-side handling of a content-script message. The sender URL must be an allowlisted CRM page;
-   * the message itself is untrusted page-derived data.
+   * the message itself is untrusted page-derived data. Lusha/Apollo pages count only with `pageContextEnabled: true`.
    */
-  function uriFromMessage(message, senderUrl, nowSeconds, requestId) {
+  function uriFromMessage(message, senderUrl, nowSeconds, requestId, options = {}) {
     if (!message || message.type !== 'sefirah-dial') return null;
     let origin;
     try { origin = new URL(senderUrl); } catch { return null; }
-    const source = Object.keys(RETURN_HOSTS).find((s) => RETURN_HOSTS[s].includes(origin.hostname));
+    let source = Object.keys(RETURN_HOSTS).find((s) => RETURN_HOSTS[s].includes(origin.hostname));
+    if (!source && options.pageContextEnabled === true) {
+      source = Object.keys(PAGE_CONTEXT_SITES).find((s) => PAGE_CONTEXT_SITES[s].hosts.includes(origin.hostname));
+    }
     if (!source || origin.protocol !== 'https:' || message.source !== source) return null;
     return buildDialRequestUri({
       number: message.number, source, crm: message.crm || null, name: message.name || null,
@@ -125,7 +145,10 @@
     };
   }
 
-  const api = { buildDialRequestUri, numberFromTelHref, normalizeNumber, isAllowedReturnUrl, uriFromMessage, createClickHandler, LIFETIME_SECONDS, CLICK_GUARD_MS };
+  const api = {
+    buildDialRequestUri, numberFromTelHref, normalizeNumber, isAllowedReturnUrl, uriFromMessage, createClickHandler,
+    pageContextContentScripts, PAGE_CONTEXT_ORIGINS, LIFETIME_SECONDS, CLICK_GUARD_MS,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SefirahDialRequest = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

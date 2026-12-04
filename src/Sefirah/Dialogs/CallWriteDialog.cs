@@ -29,6 +29,7 @@ public sealed partial class CallWriteDialog : ContentDialog
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly string? lookupError;
     private readonly bool storeUnreadable;
+    private readonly bool compassDirect;
     private bool locked;
     private bool editable;
 
@@ -46,7 +47,8 @@ public sealed partial class CallWriteDialog : ContentDialog
         Style = (Style)Application.Current.Resources["DefaultContentDialogStyle"];
         Title = "Výsledek hovoru";
         PrimaryButtonText = "Zapsat do HubSpotu";
-        SecondaryButtonText = "Kopírovat pro Compass";
+        compassDirect = Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassSettings>().CompassWriteBackEnabled;
+        SecondaryButtonText = compassDirect ? "Zapsat do Compassu…" : "Kopírovat pro Compass";
         CloseButtonText = "Zavřít";
         DefaultButton = ContentDialogButton.Close;
 
@@ -227,8 +229,16 @@ public sealed partial class CallWriteDialog : ContentDialog
         }
     }
 
+    /// <summary>The user chose "Zapsat do Compassu…" (direct write-back is on): the caller opens <see cref="CompassCallDialog"/> next.</summary>
+    public bool OpenCompassRequested { get; private set; }
+
     private async void OnSecondaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
+        if (compassDirect)
+        {
+            OpenCompassRequested = true; // close this dialog; WinUI shows one ContentDialog at a time
+            return;
+        }
         args.Cancel = true;
         var deferral = args.GetDeferral();
         try

@@ -1,0 +1,58 @@
+From 8bf0d5e614f032f4629188c83cce23504b37469e Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:17:25 +0100
+Subject: [PATCH 14/15] feat(dial): accept apollo/lusha as DialRequest v1
+ page-context sources (F14)
+
+Mod export: feat/lusha-apollo-context as merged in e09cbd4 (src part = 7fb48b2). Still gated by the off-by-default Volani z CRM setting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Sefirah/Data/Models/DialRequest.cs      | 7 +++++--
+ src/Sefirah/Services/ContactContextStore.cs | 2 ++
+ src/Sefirah/Utils/DialRequestParser.cs      | 2 ++
+ 3 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/Sefirah/Data/Models/DialRequest.cs b/src/Sefirah/Data/Models/DialRequest.cs
+index 1b0430f..5f2bc1e 100644
+--- a/src/Sefirah/Data/Models/DialRequest.cs
++++ b/src/Sefirah/Data/Models/DialRequest.cs
+@@ -1,7 +1,10 @@
+ namespace Sefirah.Data.Models;
+ 
+-/// <summary>Where a DialRequest v1 claims to come from. A hint only: a URI never proves its origin.</summary>
+-public enum DialSource { HubSpot, Compass, Tel, Other }
++/// <summary>
++/// Where a DialRequest v1 claims to come from. A hint only: a URI never proves its origin.
++/// Apollo and Lusha (F14) carry only a number and a name read from the open page: never a CRM identity or a return URL.
++/// </summary>
++public enum DialSource { HubSpot, Compass, Tel, Other, Apollo, Lusha }
+ 
+ /// <summary>CRM record reference: HubSpot portal + object type + object id, or a Compass client id.</summary>
+ public sealed record CrmIdentity(string? PortalId, string ObjectType, string ObjectId);
+diff --git a/src/Sefirah/Services/ContactContextStore.cs b/src/Sefirah/Services/ContactContextStore.cs
+index 31ae3ec..194205c 100644
+--- a/src/Sefirah/Services/ContactContextStore.cs
++++ b/src/Sefirah/Services/ContactContextStore.cs
+@@ -13,6 +13,8 @@ public sealed record ContactContext(string RequestId, string Number, DialSource
+         DialSource.HubSpot => "HubSpot",
+         DialSource.Compass => "Compass",
+         DialSource.Tel => "Odkaz tel:",
++        DialSource.Apollo => "Apollo (stránka)",
++        DialSource.Lusha => "Lusha (stránka)",
+         _ => "Jiný zdroj"
+     };
+     public override string ToString() => Label;
+diff --git a/src/Sefirah/Utils/DialRequestParser.cs b/src/Sefirah/Utils/DialRequestParser.cs
+index 33b9d76..62e9fe6 100644
+--- a/src/Sefirah/Utils/DialRequestParser.cs
++++ b/src/Sefirah/Utils/DialRequestParser.cs
+@@ -64,6 +64,8 @@ public static class DialRequestParser
+             "compass" => DialSource.Compass,
+             "tel" => DialSource.Tel,
+             "other" => DialSource.Other,
++            "apollo" => DialSource.Apollo,
++            "lusha" => DialSource.Lusha,
+             _ => null
+         };
+         if (source is null) return Fail(DialRequestError.UnknownSource);

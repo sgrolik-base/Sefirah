@@ -1,0 +1,1838 @@
+From 74836413e66e12efc8c895c00253c375827f58f2 Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 10:37:43 +0100
+Subject: [PATCH 15/15] feat(compass): confirmed call write-back to Compass via
+ MCP log_client_contact (off by default)
+
+OAuth PKCE loopback, write only after confirmation, no duplicate dial button on Compass pages.
+Includes review fixes (honest resend text, dialog reconfirm, iss check, RPC errors) and final-review fixes
+(dial-link client offered, never preselected; token endpoint failure defers instead of Unknown;
+unreadable compass-writes.json shows the copy fallback; locked view shows the next step).
+Tree = feat/sales-integrations-2 after 25d5f72 + final-review fixes (src).
+---
+ src/Sefirah/Dialogs/CallWriteDialog.cs        |  12 +-
+ src/Sefirah/Dialogs/CompassCallDialog.cs      | 322 ++++++++++++++++++
+ src/Sefirah/Helpers/AppLifecycleHelper.cs     |  18 +
+ .../Integrations/Compass/CompassCallDraft.cs  | 155 +++++++++
+ .../Compass/CompassCallService.cs             | 156 +++++++++
+ .../Integrations/Compass/CompassCallSink.cs   | 143 ++++++++
+ .../Integrations/Compass/CompassContracts.cs  |  46 +++
+ .../Integrations/Compass/CompassMcpClient.cs  | 194 +++++++++++
+ .../Compass/CompassOAuthClient.cs             | 270 +++++++++++++++
+ .../Integrations/Compass/CompassWriteStore.cs | 131 +++++++
+ .../Compass/HttpClientCompassHttp.cs          |  43 +++
+ .../Integrations/DialContextAdapter.cs        |  18 +
+ .../GoogleContacts/GoogleContactsModels.cs    |   4 +-
+ .../LoopbackAuthorizationReceiver.cs          |   4 +-
+ .../GeneralSettingsService.Compass.cs         |  14 +
+ src/Sefirah/ViewModels/CallsPageViewModel.cs  |   8 +
+ .../Settings/GeneralViewModel.Compass.cs      |  67 ++++
+ src/Sefirah/Views/CallsPage.xaml.cs           |   2 +
+ src/Sefirah/Views/Settings/GeneralPage.xaml   |  17 +
+ 19 files changed, 1619 insertions(+), 5 deletions(-)
+ create mode 100644 src/Sefirah/Dialogs/CompassCallDialog.cs
+ create mode 100644 src/Sefirah/Services/Integrations/Compass/CompassCallDraft.cs
+ create mode 100644 src/Sefirah/Services/Integrations/Compass/CompassCallService.cs
+ create mode 100644 src/Sefirah/Services/Integrations/Compass/CompassCallSink.cs
+ create mode 100644 src/Sefirah/Services/Integrations/Compass/CompassContracts.cs
+ create mode 100644 src/Sefirah/Services/Integrations/Compass/CompassMcpClient.cs
+ create mode 100644 src/Sefirah/Services/Integrations/Compass/CompassOAuthClient.cs
+ create mode 100644 src/Sefirah/Services/Integrations/Compass/CompassWriteStore.cs
+ create mode 100644 src/Sefirah/Services/Integrations/Compass/HttpClientCompassHttp.cs
+ create mode 100644 src/Sefirah/Services/Settings/GeneralSettingsService.Compass.cs
+ create mode 100644 src/Sefirah/ViewModels/Settings/GeneralViewModel.Compass.cs
+
+diff --git a/src/Sefirah/Dialogs/CallWriteDialog.cs b/src/Sefirah/Dialogs/CallWriteDialog.cs
+index a9a7834..e5190c8 100644
+--- a/src/Sefirah/Dialogs/CallWriteDialog.cs
++++ b/src/Sefirah/Dialogs/CallWriteDialog.cs
+@@ -29,6 +29,7 @@ public sealed partial class CallWriteDialog : ContentDialog
+     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
+     private readonly string? lookupError;
+     private readonly bool storeUnreadable;
++    private readonly bool compassDirect;
+     private bool locked;
+     private bool editable;
+ 
+@@ -46,7 +47,8 @@ public sealed partial class CallWriteDialog : ContentDialog
+         Style = (Style)Application.Current.Resources["DefaultContentDialogStyle"];
+         Title = "Výsledek hovoru";
+         PrimaryButtonText = "Zapsat do HubSpotu";
+-        SecondaryButtonText = "Kopírovat pro Compass";
++        compassDirect = Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassSettings>().CompassWriteBackEnabled;
++        SecondaryButtonText = compassDirect ? "Zapsat do Compassu…" : "Kopírovat pro Compass";
+         CloseButtonText = "Zavřít";
+         DefaultButton = ContentDialogButton.Close;
+ 
+@@ -227,8 +229,16 @@ public sealed partial class CallWriteDialog : ContentDialog
+         }
+     }
+ 
++    /// <summary>The user chose "Zapsat do Compassu…" (direct write-back is on): the caller opens <see cref="CompassCallDialog"/> next.</summary>
++    public bool OpenCompassRequested { get; private set; }
++
+     private async void OnSecondaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+     {
++        if (compassDirect)
++        {
++            OpenCompassRequested = true; // close this dialog; WinUI shows one ContentDialog at a time
++            return;
++        }
+         args.Cancel = true;
+         var deferral = args.GetDeferral();
+         try
+diff --git a/src/Sefirah/Dialogs/CompassCallDialog.cs b/src/Sefirah/Dialogs/CompassCallDialog.cs
+new file mode 100644
+index 0000000..e531c22
+--- /dev/null
++++ b/src/Sefirah/Dialogs/CompassCallDialog.cs
+@@ -0,0 +1,322 @@
++using System.Globalization;
++using Microsoft.UI.Xaml;
++using Microsoft.UI.Xaml.Controls;
++using Sefirah.Data.Models;
++using Sefirah.Services.Integrations;
++using Sefirah.Services.Integrations.Compass;
++using Windows.ApplicationModel.DataTransfer;
++
++namespace Sefirah.Dialogs;
++
++/// <summary>
++/// Post-call draft for Compass (Zapsat kontakt, channel = call). Shows exactly the text Compass will store. The user picks the client:
++/// one named by a dial link is offered (marked unverified, never preselected), others come from a search the user types. Nothing is
++/// sent until "Zapsat do Compassu" is pressed. "Kopírovat text" is the copy-paste fallback.
++/// </summary>
++public sealed partial class CompassCallDialog : ContentDialog
++{
++    private static readonly CompassOutcome[] Outcomes = Enum.GetValues<CompassOutcome>();
++
++    private readonly CompassCallDraft draft;
++    private readonly CompassCallService service;
++    private readonly CompassCallSink sink;
++    private readonly bool storeUnreadable;
++    private readonly ComboBox clientBox = new() { Header = "Klient v Compassu", HorizontalAlignment = HorizontalAlignment.Stretch };
++    private readonly TextBox searchBox = new() { PlaceholderText = "Název, doména nebo IČO klienta", MinWidth = 240 };
++    private readonly Button searchButton = new() { Content = "Hledat" };
++    private readonly ComboBox outcomeBox = new() { Header = "Výsledek hovoru (vyberte)", HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = "Nevybráno" };
++    private readonly TextBox noteBox = new() { Header = "Poznámka", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 80 };
++    private readonly TextBox stepBox = new() { Header = "Další krok (nepovinné, max. 200 znaků)" };
++    private readonly CalendarDatePicker stepDue = new() { Header = "Termín kroku" };
++    private readonly ComboBox stepTurn = new() { Header = "Na tahu", ItemsSource = new List<string> { "Já", "Klient" }, SelectedIndex = 0 };
++    private readonly TextBlock preview = new() { TextWrapping = TextWrapping.Wrap, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas") };
++    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
++    private IReadOnlyList<CompassClient> choices = [];
++    private bool locked;
++    private bool updating;
++
++    private CompassCallDialog(CompassCallDraft draft, CompassWriteRecord? existing, bool reconfirm, bool storeUnreadable, CompassCallService service, CompassCallSink sink)
++    {
++        this.draft = draft;
++        this.storeUnreadable = storeUnreadable;
++        this.service = service;
++        this.sink = sink;
++
++        XamlRoot = App.MainWindow.Content!.XamlRoot;
++        Style = (Style)Application.Current.Resources["DefaultContentDialogStyle"];
++        Title = "Zapsat hovor do Compassu";
++        PrimaryButtonText = "Zapsat do Compassu";
++        SecondaryButtonText = "Kopírovat text";
++        CloseButtonText = "Zavřít";
++        DefaultButton = ContentDialogButton.Close;
++
++        var ev = draft.Event;
++        var details = new StackPanel { Spacing = 2 };
++        details.Children.Add(new TextBlock { Text = $"{(ev.Direction == CallDirection.Outgoing ? "Odchozí" : "Příchozí")} hovor: {ev.Number}", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
++        details.Children.Add(new TextBlock { Text = "Začátek: " + ev.StartUtc.ToLocalTime().ToString("d. M. yyyy H:mm", CultureInfo.InvariantCulture) });
++
++        var search = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
++        search.Children.Add(searchBox);
++        search.Children.Add(searchButton);
++        outcomeBox.ItemsSource = Outcomes.Select(CompassOutcomeText.ToCzech).ToList();
++        var step = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
++        step.Children.Add(stepDue);
++        step.Children.Add(stepTurn);
++
++        var panel = new StackPanel { Spacing = 12, MinWidth = 380 };
++        panel.Children.Add(details);
++        panel.Children.Add(search);
++        panel.Children.Add(clientBox);
++        panel.Children.Add(outcomeBox);
++        panel.Children.Add(noteBox);
++        panel.Children.Add(stepBox);
++        panel.Children.Add(step);
++        panel.Children.Add(new TextBlock { Text = "Do Compassu se zapíše přesně tento text (kanál: hovor):", Opacity = 0.7 });
++        panel.Children.Add(preview);
++        panel.Children.Add(status);
++        Content = new ScrollViewer { Content = panel };
++
++        PrimaryButtonClick += OnPrimaryClick;
++        SecondaryButtonClick += OnSecondaryClick;
++        searchButton.Click += OnSearchClick;
++        // Attached in every mode: a locked view can be unlocked for a re-confirmation (see OnPrimaryClick). Programmatic changes
++        // (locked view, UpdateChoices, Prefill) are ignored so they never overwrite the draft.
++        clientBox.SelectionChanged += (_, _) => { if (locked || updating) return; draft.Select(clientBox.SelectedIndex >= 0 && clientBox.SelectedIndex < choices.Count ? choices[clientBox.SelectedIndex] : null); Refresh(); };
++        outcomeBox.SelectionChanged += (_, _) => { if (locked || updating) return; draft.Outcome = outcomeBox.SelectedIndex >= 0 ? Outcomes[outcomeBox.SelectedIndex] : null; Refresh(); };
++        noteBox.TextChanged += (_, _) => { if (locked || updating) return; draft.Note = noteBox.Text; Refresh(); };
++        stepBox.TextChanged += (_, _) => { if (locked || updating) return; UpdateStep(); Refresh(); };
++        stepDue.DateChanged += (_, _) => { if (locked || updating) return; UpdateStep(); Refresh(); };
++        stepTurn.SelectionChanged += (_, _) => { if (locked || updating) return; UpdateStep(); Refresh(); };
++        UpdateChoices();
++
++        if (existing is not null && !reconfirm)
++        {
++            var c = existing.Confirmation;
++            Lock();
++            clientBox.ItemsSource = new List<string> { $"{c.Client.Name} · {c.Client.CompanyId}" };
++            clientBox.SelectedIndex = 0;
++            outcomeBox.SelectedIndex = Array.IndexOf(Outcomes, c.Outcome);
++            noteBox.Text = c.Note;
++            stepBox.Text = c.NextStep?.Text ?? string.Empty;
++            stepDue.Date = c.NextStep is { } sent ? new DateTimeOffset(sent.Due.ToDateTime(TimeOnly.MinValue)) : null;
++            stepTurn.SelectedIndex = c.NextStep?.Turn == CompassTurn.Client ? 1 : 0;
++            preview.Text = c.Text;
++            ShowState(service.GetEffectiveState(ev.DurableKey));
++            Refresh();
++            return;
++        }
++
++        if (existing is not null)
++        {
++            Prefill(existing.Confirmation);
++            status.Text = "Compass předchozí zápis odmítl" + (existing.RejectReason is { } reason ? $" ({reason})" : "") + ". Opravte návrh a potvrďte ho znovu.";
++        }
++        Refresh();
++    }
++
++    /// <summary>Builds the draft for a call-log row; a client named by a dial link for this number is offered, not preselected.</summary>
++    public static CompassCallDialog Create(string deviceId, CallLog callLog)
++    {
++        var ev = CallEvent.Create(deviceId, callLog.CallLogId, callLog.CallContact.Address, callLog.IsOutgoing,
++            callLog.CallType.ToString(), callLog.TimestampMillis, callLog.DurationSeconds);
++        var service = Ioc.Default.GetRequiredService<CompassCallService>();
++        var contexts = Ioc.Default.GetRequiredService<Sefirah.Services.ContactContextStore>().FindByNumber(ev.Number);
++        CompassWriteRecord? existing = null;
++        var storeUnreadable = false;
++        try
++        {
++            existing = service.Get(ev.DurableKey);
++        }
++        catch (CallWriteStoreException)
++        {
++            storeUnreadable = true; // the dialog offers only the copy fallback; nothing is stored or sent
++        }
++        var reconfirm = existing is not null && service.CanReconfirm(ev.DurableKey);
++        return new CompassCallDialog(CompassCallDraft.Create(ev, DialContextAdapter.CompassClientFor(contexts)), existing, reconfirm, storeUnreadable, service,
++            Ioc.Default.GetRequiredService<CompassCallSink>());
++    }
++
++    private async void OnSearchClick(object sender, RoutedEventArgs e)
++    {
++        searchButton.IsEnabled = false;
++        try
++        {
++            status.Text = "Hledám v Compassu…";
++            var result = await service.SearchClientsAsync(searchBox.Text ?? string.Empty, CancellationToken.None);
++            draft.SetSearchResults(result.Clients);
++            UpdateChoices();
++            status.Text = result.Status switch
++            {
++                CompassSearchStatus.Ok when result.Clients.Count == 0 => "Nic nenalezeno. Zkuste jiný název nebo doménu.",
++                CompassSearchStatus.Ok => $"Nalezeno {result.Clients.Count}. Vyberte klienta.",
++                CompassSearchStatus.Disabled => "Zápis do Compassu je vypnutý (Nastavení → Obecné).",
++                CompassSearchStatus.ReconnectRequired => "Compass vyžaduje nové přihlášení (Nastavení → Obecné → Připojit).",
++                CompassSearchStatus.RateLimited => "Compass požádal o zpomalení. Zkuste to za chvíli.",
++                _ => "Hledání selhalo" + (result.Message is { } m ? $": {m}" : ".")
++            };
++        }
++        catch (Exception ex)
++        {
++            status.Text = "Hledání selhalo (" + ex.GetType().Name + ").";
++        }
++        finally
++        {
++            searchButton.IsEnabled = !locked;
++            Refresh();
++        }
++    }
++
++    private async void OnPrimaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
++    {
++        args.Cancel = true;
++        var deferral = args.GetDeferral();
++        try
++        {
++            IsPrimaryButtonEnabled = false;
++            status.Text = "Zapisuji…";
++            var state = await service.ConfirmAndSendAsync(draft, CancellationToken.None);
++            Lock();
++            ShowState(state);
++            if (state == OutboxState.Failed && service.CanReconfirm(draft.Event.DurableKey))
++            {
++                Unlock();
++                if (service.Get(draft.Event.DurableKey) is { } rejected)
++                    Prefill(rejected.Confirmation);
++                status.Text += " Opravte návrh a potvrďte ho znovu.";
++            }
++        }
++        catch (CallWriteExpiredException)
++        {
++            status.Text = "Hovor je starší než nastavená retence historie, do Compassu se nezapíše.";
++        }
++        catch (InvalidOperationException ex)
++        {
++            status.Text = ex.Message; // off or incomplete draft: nothing stored or sent
++        }
++        catch (Exception ex)
++        {
++            status.Text = "Zápis se nepodařilo dokončit (" + ex.GetType().Name + "). Stav se ověří při dalším pokusu.";
++        }
++        finally
++        {
++            Refresh();
++            deferral.Complete();
++        }
++    }
++
++    private void OnSecondaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
++    {
++        args.Cancel = true;
++        try
++        {
++            var package = new DataPackage();
++            package.SetText(preview.Text);
++            Clipboard.SetContent(package);
++            status.Text = "Text je ve schránce. V Compassu ho vložte do Zapsat kontakt.";
++        }
++        catch (Exception ex)
++        {
++            status.Text = "Text se nepodařilo zkopírovat (" + ex.GetType().Name + ").";
++        }
++    }
++
++    private void UpdateChoices()
++    {
++        var list = new List<CompassClient>();
++        if (draft.DialContextClient is { } dial)
++            list.Add(dial);
++        list.AddRange(draft.SearchResults.Where(c => c != draft.DialContextClient));
++        choices = list;
++        // Replacing ItemsSource raises SelectionChanged with index -1; without the guard that would clear the draft's client.
++        var wasUpdating = updating;
++        updating = true;
++        try
++        {
++            clientBox.ItemsSource = list.Select(c => $"{c.Name} · {c.CompanyId}{(c.Detail is { } d ? " · " + d : "")}").ToList();
++            clientBox.SelectedIndex = draft.SelectedClient is { } selected ? list.IndexOf(selected) : -1;
++        }
++        finally
++        {
++            updating = wasUpdating;
++        }
++        clientBox.PlaceholderText = list.Count == 0 ? "Vyhledejte klienta" : "Vyberte klienta";
++    }
++
++    /// <summary>Fills the draft and the form from a confirmation Compass rejected, so the user corrects it instead of starting over.</summary>
++    private void Prefill(CompassCallConfirmation c)
++    {
++        updating = true;
++        try
++        {
++            if (c.Client != draft.DialContextClient && !draft.SearchResults.Contains(c.Client))
++                draft.SetSearchResults([c.Client, .. draft.SearchResults]);
++            draft.Select(c.Client);
++            draft.Outcome = c.Outcome;
++            draft.Note = c.Note;
++            draft.NextStep = c.NextStep;
++            UpdateChoices();
++            outcomeBox.SelectedIndex = Array.IndexOf(Outcomes, c.Outcome);
++            noteBox.Text = c.Note;
++            stepBox.Text = c.NextStep?.Text ?? string.Empty;
++            stepDue.Date = c.NextStep is { } step ? new DateTimeOffset(step.Due.ToDateTime(TimeOnly.MinValue)) : null;
++            stepTurn.SelectedIndex = c.NextStep?.Turn == CompassTurn.Client ? 1 : 0;
++        }
++        finally
++        {
++            updating = false;
++        }
++    }
++
++    private void UpdateStep()
++    {
++        var text = stepBox.Text?.Trim() ?? string.Empty;
++        draft.NextStep = text.Length == 0
++            ? null
++            : new CompassNextStep(text, stepDue.Date is { } due ? DateOnly.FromDateTime(due.Date) : DateOnly.MinValue,
++                stepTurn.SelectedIndex == 1 ? CompassTurn.Client : CompassTurn.Me);
++    }
++
++    private void Refresh()
++    {
++        if (!locked)
++            preview.Text = draft.BuildText();
++        if (storeUnreadable)
++        {
++            IsPrimaryButtonEnabled = searchButton.IsEnabled = false;
++            status.Text = "Soubor zápisů do Compassu (compass-writes.json) nejde přečíst. Nic se neuloží ani neodešle; text lze zkopírovat.";
++            return;
++        }
++        var finished = locked && service.GetEffectiveState(draft.Event.DurableKey) is OutboxState.Done or OutboxState.Failed;
++        var error = draft.GetValidationError(DateOnly.FromDateTime(DateTime.Now));
++        IsPrimaryButtonEnabled = sink.State is CompassConnectionState.Ready or CompassConnectionState.NeedsReconnect && !finished && (locked || error is null);
++        if (!locked && sink.State is CompassConnectionState.Disabled or CompassConnectionState.NotConnected)
++            status.Text = "Compass není zapnutý nebo připojený (Nastavení → Obecné). Text lze zkopírovat.";
++        else if (!locked && error is not null && status.Text.Length == 0)
++            status.Text = error;
++    }
++
++    private void Lock()
++    {
++        locked = true;
++        clientBox.IsEnabled = outcomeBox.IsEnabled = searchButton.IsEnabled = stepTurn.IsEnabled = stepDue.IsEnabled = false;
++        noteBox.IsReadOnly = searchBox.IsReadOnly = stepBox.IsReadOnly = true;
++    }
++
++    private void Unlock()
++    {
++        locked = false;
++        clientBox.IsEnabled = outcomeBox.IsEnabled = searchButton.IsEnabled = stepTurn.IsEnabled = stepDue.IsEnabled = true;
++        noteBox.IsReadOnly = searchBox.IsReadOnly = stepBox.IsReadOnly = false;
++    }
++
++    private void ShowState(OutboxState? state) => status.Text = state switch
++    {
++        OutboxState.Done => "Zapsáno do Compassu jako hovor.",
++        OutboxState.Failed => "Compass zápis odmítl" + (service.Get(draft.Event.DurableKey)?.RejectReason is { } r ? $": {r}" : ".") + " Automaticky se znovu neposílá.",
++        OutboxState.Unknown or OutboxState.InFlight => "Výsledek odeslání není jistý. Samo se znovu neodešle: do 23 h od prvního pokusu otevřete tento hovor a stiskněte Zapsat do Compassu (stejný klíč, Compass ho nezapíše dvakrát). Potom zkontrolujte historii klienta v Compassu.",
++        null => "Zápis není ve frontě. Stiskněte Zapsat do Compassu znovu.",
++        _ => sink.State == CompassConnectionState.NeedsReconnect || sink.State == CompassConnectionState.NotConnected
++            ? "Compass vyžaduje nové přihlášení (Nastavení → Obecné → Připojit). Zápis čeká; samo se neodešle, po přihlášení otevřete tento hovor a stiskněte Zapsat do Compassu."
++            : "Zápis čeká (Compass požádal o zpomalení nebo je přihlášení dočasně nedostupné). Samo se neodešle: za chvíli stiskněte Zapsat do Compassu znovu."
++    };
++}
+diff --git a/src/Sefirah/Helpers/AppLifecycleHelper.cs b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+index 5b549f6..8363b8e 100644
+--- a/src/Sefirah/Helpers/AppLifecycleHelper.cs
++++ b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+@@ -161,6 +161,24 @@ public static class AppLifecycleHelper
+                 .AddSingleton(sp => new HubSpotCallSink(sp.GetRequiredService<IHubSpotHttp>(), sp.GetRequiredService<IHubSpotCredentialStore>(), sp.GetRequiredService<CallWriteStore>()))
+                 .AddSingleton(sp => new HubSpotContactLookup(sp.GetRequiredService<IHubSpotHttp>(), sp.GetRequiredService<IHubSpotCredentialStore>()))
+                 .AddSingleton(sp => new CallWriteService(sp.GetRequiredService<CallOutbox>(), sp.GetRequiredService<CallWriteStore>(), sp.GetRequiredService<HubSpotCallSink>()))
++                // Compass write-back via MCP log_client_contact. Off by default (CompassWriteBackEnabled); nothing is searched or sent
++                // until the user turns it on, signs in and confirms a draft. Own outbox file: one call may also go to HubSpot.
++                .AddSingleton<Sefirah.Services.Integrations.Compass.ICompassSettings>(sp => (GeneralSettingsService)sp.GetRequiredService<IGeneralSettingsService>())
++                .AddSingleton<Sefirah.Services.Integrations.Compass.ICompassHttp, Sefirah.Services.Integrations.Compass.HttpClientCompassHttp>()
++                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassOAuthClient(
++                    sp.GetRequiredService<Sefirah.Services.Integrations.GoogleContacts.ISecretStore>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassHttp>(),
++                    TimeProvider.System, sp.GetRequiredService<Sefirah.Services.Integrations.GoogleContacts.IAuthorizationCodeReceiver>(),
++                    sp.GetRequiredService<Sefirah.Services.Integrations.GoogleContacts.IBrowserLauncher>()))
++                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassMcpClient(
++                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassHttp>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassOAuthClient>()))
++                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassWriteStore(Path.Combine(ApplicationData.Current.LocalFolder.Path, "Integrations", "compass-writes.json")))
++                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassCallSink(
++                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassMcpClient>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassOAuthClient>(),
++                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassSettings>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassWriteStore>()))
++                .AddSingleton(sp => new Sefirah.Services.Integrations.Compass.CompassCallService(
++                    new CallOutbox(Path.Combine(ApplicationData.Current.LocalFolder.Path, "Integrations", "compass-outbox.json")),
++                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassWriteStore>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassCallSink>(),
++                    sp.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassMcpClient>(), sp.GetRequiredService<Sefirah.Services.Integrations.Compass.ICompassSettings>()))
+ 
+                 // ViewModels
+                 .AddSingleton<MainPageViewModel>()
+diff --git a/src/Sefirah/Services/Integrations/Compass/CompassCallDraft.cs b/src/Sefirah/Services/Integrations/Compass/CompassCallDraft.cs
+new file mode 100644
+index 0000000..0d40099
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/Compass/CompassCallDraft.cs
+@@ -0,0 +1,155 @@
++using System.Globalization;
++using System.Security.Cryptography;
++using System.Text;
++using Sefirah.Data.Models;
++
++namespace Sefirah.Services.Integrations.Compass;
++
++/// <summary>Compass's one outcome list ("Výsledek kontaktu", příručka §6). Always chosen by a person, never derived from duration.</summary>
++public enum CompassOutcome { NotReached, Talked, Interested, NotInterested, MeetingBooked, Won }
++
++public enum CompassTurn { Me, Client }
++
++/// <summary>Optional follow-up step created with the entry (<c>next_step</c>: text ≤ 200, due today or later, who is on turn).
++/// <see cref="DateOnly.MinValue"/> = no date chosen yet. Compass checks the date on arrival, so a step due today that is sent later is refused.</summary>
++public sealed record CompassNextStep(string Text, DateOnly Due, CompassTurn Turn);
++
++/// <summary>What the user saw and explicitly confirmed; <see cref="Text"/> is exactly what Compass will store.</summary>
++public sealed record CompassCallConfirmation(CallEvent Event, CompassClient Client, CompassOutcome Outcome, string Note, CompassNextStep? NextStep, string Text, DateTimeOffset ConfirmedUtc);
++
++public static class CompassOutcomeText
++{
++    public static string ToCzech(CompassOutcome outcome) => outcome switch
++    {
++        CompassOutcome.NotReached => "Nedovoláno",
++        CompassOutcome.Talked => "Mluvili jsme",
++        CompassOutcome.Interested => "Zájem",
++        CompassOutcome.NotInterested => "Bez zájmu",
++        CompassOutcome.MeetingBooked => "Schůzka domluvena",
++        _ => "Vyhráno"
++    };
++}
++
++/// <summary>
++/// Post-call draft for Compass "Zapsat kontakt" (channel = call). No client is ever preselected. A client named by a dial context
++/// (a <c>sefirah:dial</c> link, unauthenticated: any page can build it) is only offered as a choice, marked unverified. Otherwise the
++/// user types a name or domain, Sefirah searches Compass, and the user picks one result; a search result is never selected
++/// automatically, not even a single one. Nothing is sent until <see cref="Confirm"/> succeeds; nothing is trimmed silently (Compass refuses long texts too).
++/// </summary>
++public sealed class CompassCallDraft
++{
++    public const int MaxTextLength = 2000;
++    public const int MaxNextStepLength = 200;
++
++    private CompassCallDraft(CallEvent callEvent, CompassClient? dialContextClient)
++    {
++        Event = callEvent;
++        DialContextClient = dialContextClient;
++    }
++
++    public CallEvent Event { get; }
++
++    /// <summary>Client named by the dial link (unauthenticated: any page can build the link), offered but never preselected; null for tel: calls.</summary>
++    public CompassClient? DialContextClient { get; }
++
++    /// <summary>Results of the last search the user ran. Never selected automatically.</summary>
++    public IReadOnlyList<CompassClient> SearchResults { get; private set; } = [];
++
++    public CompassClient? SelectedClient { get; private set; }
++
++    public CompassOutcome? Outcome { get; set; }
++
++    public string Note { get; set; } = string.Empty;
++
++    public CompassNextStep? NextStep { get; set; }
++
++    public static CompassCallDraft Create(CallEvent callEvent, CompassClient? dialContextClient = null) => new(callEvent, dialContextClient);
++
++    /// <summary>Shows new search results. A selection that came from the previous search is cleared; the dial context stays.</summary>
++    public void SetSearchResults(IReadOnlyList<CompassClient> results)
++    {
++        SearchResults = results;
++        if (SelectedClient is not null && SelectedClient != DialContextClient && !results.Contains(SelectedClient))
++            SelectedClient = null;
++    }
++
++    /// <summary>The user's pick: only the dial context or one of the shown results. Returns false for anything else.</summary>
++    public bool Select(CompassClient? client)
++    {
++        if (client is not null && client != DialContextClient && !SearchResults.Contains(client))
++            return false;
++        SelectedClient = client;
++        return true;
++    }
++
++    /// <summary>Several clients were found and the user has not picked one.</summary>
++    public bool RequiresClientChoice => SelectedClient is null && SearchResults.Count > 0;
++
++    /// <summary>Exactly the text that will be stored in Compass.</summary>
++    public string BuildText()
++    {
++        var lines = new List<string>
++        {
++            "Výsledek: " + (Outcome is { } outcome ? CompassOutcomeText.ToCzech(outcome) : "nevybrán"),
++            $"Hovor {(Event.Direction == CallDirection.Outgoing ? "odchozí" : "příchozí")}, délka {FormatDuration(Event.DurationSeconds)} (zapsáno ze Sefirah)"
++        };
++        var note = Normalize(Note);
++        if (note.Length > 0)
++            lines.Add(note);
++        return string.Join('\n', lines);
++    }
++
++    /// <summary>Czech reason why the draft cannot be confirmed yet; null when it can.</summary>
++    public string? GetValidationError(DateOnly todayLocal)
++    {
++        if (SelectedClient is null)
++            return SearchResults.Count > 0 ? "Vyberte klienta z nalezených."
++                : DialContextClient is not null ? "Vyberte klienta z odkazu (neověřený), nebo ho vyhledejte v Compassu."
++                : "Vyhledejte klienta v Compassu (název nebo doména) a vyberte ho.";
++        if (Outcome is null)
++            return "Vyberte výsledek hovoru.";
++        var length = BuildText().Length;
++        if (length > MaxTextLength)
++            return $"Text má {length} znaků, Compass přijme nejvýš {MaxTextLength}. Zkraťte poznámku.";
++        if (NextStep is { } step)
++        {
++            var text = Normalize(step.Text);
++            if (text.Length == 0)
++                return "Doplňte text dalšího kroku, nebo krok odeberte.";
++            if (text.Length > MaxNextStepLength)
++                return $"Další krok má {text.Length} znaků, nejvýš {MaxNextStepLength}.";
++            if (step.Due == DateOnly.MinValue)
++                return "Vyberte termín dalšího kroku.";
++            if (step.Due < todayLocal)
++                return "Termín dalšího kroku musí být dnes nebo později.";
++        }
++        return null;
++    }
++
++    /// <summary>Freezes the draft as the user's explicit confirmation. Throws <see cref="InvalidOperationException"/> when incomplete.</summary>
++    public CompassCallConfirmation Confirm(DateTimeOffset nowUtc, DateOnly todayLocal)
++    {
++        if (GetValidationError(todayLocal) is { } error)
++            throw new InvalidOperationException(error);
++        var step = NextStep is { } s ? s with { Text = Normalize(s.Text) } : null;
++        return new CompassCallConfirmation(Event, SelectedClient!, Outcome!.Value, Normalize(Note), step, BuildText(), nowUtc);
++    }
++
++    /// <summary>
++    /// Idempotency key for <c>log_client_contact</c>: derived from the durable call key (no phone number) and the confirmation
++    /// revision, so every retry and replay of one confirmation reuses it, and only a new confirmation after a rejection gets a new one.
++    /// </summary>
++    public static string IdempotencyKey(string durableKey, int revision) =>
++        "sefirah-call-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(durableKey)))[..40].ToLowerInvariant()
++        + "-r" + revision.ToString(CultureInfo.InvariantCulture);
++
++    private static string Normalize(string? text) => (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n').Trim();
++
++    private static string FormatDuration(long seconds)
++    {
++        if (seconds < 60)
++            return $"{Math.Max(seconds, 0)} s";
++        var ts = TimeSpan.FromSeconds(seconds);
++        return ts.TotalHours >= 1 ? $"{(int)ts.TotalHours} h {ts.Minutes} min" : $"{ts.Minutes} min {ts.Seconds} s";
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/Compass/CompassCallService.cs b/src/Sefirah/Services/Integrations/Compass/CompassCallService.cs
+new file mode 100644
+index 0000000..eb81faf
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/Compass/CompassCallService.cs
+@@ -0,0 +1,156 @@
++using System.Text.Json.Nodes;
++using Sefirah.Utils;
++
++namespace Sefirah.Services.Integrations.Compass;
++
++public enum CompassSearchStatus { Ok, Disabled, ReconnectRequired, RateLimited, Failed }
++
++/// <param name="Message">Compass's refusal text for the UI, if any.</param>
++public sealed record CompassSearchResult(CompassSearchStatus Status, IReadOnlyList<CompassClient> Clients, string? Message = null);
++
++/// <summary>
++/// The only path from a Compass post-call draft to a write: the user's confirmation is stored first, then the call is queued in its
++/// own durable <see cref="CallOutbox"/> (separate file from HubSpot's) and processed once. Off by default: with the setting off nothing
++/// is searched, stored or sent. A stored confirmation is kept as approved; only a write Compass definitively rejected may be corrected
++/// and confirmed again, which starts a new revision (new idempotency key).
++/// </summary>
++public sealed class CompassCallService(CallOutbox outbox, CompassWriteStore store, CompassCallSink sink, CompassMcpClient mcp, ICompassSettings settings, TimeProvider? timeProvider = null)
++{
++    public const string SearchToolName = "search_clients";
++    private readonly TimeProvider time = timeProvider ?? TimeProvider.System;
++
++    public CompassWriteRecord? Get(string durableKey) => store.Get(durableKey);
++
++    public bool CanReconfirm(string durableKey) =>
++        GetOutboxEntry(durableKey)?.State == OutboxState.Failed && store.Get(durableKey)?.RemoteEntryId is null;
++
++    /// <summary>
++    /// Read-only client search by the text the user typed (name, domain, IČO …). Never picks a result; the draft requires a choice.
++    /// </summary>
++    public async Task<CompassSearchResult> SearchClientsAsync(string query, CancellationToken cancellationToken)
++    {
++        if (!settings.CompassWriteBackEnabled)
++            return new CompassSearchResult(CompassSearchStatus.Disabled, []);
++        query = query.Trim();
++        if (query.Length is < 2 or > 100)
++            return new CompassSearchResult(CompassSearchStatus.Failed, [], "Zadejte 2 až 100 znaků.");
++        CompassToolResult result;
++        try
++        {
++            result = await mcp.CallToolAsync(SearchToolName, new JsonObject { ["dotaz"] = query, ["limit"] = 10 }, cancellationToken).ConfigureAwait(false);
++        }
++        catch (CompassReconnectRequiredException)
++        {
++            sink.MarkNeedsReconnect();
++            return new CompassSearchResult(CompassSearchStatus.ReconnectRequired, []);
++        }
++        catch (CompassTokenUnavailableException)
++        {
++            return new CompassSearchResult(CompassSearchStatus.Failed, [], "přihlášení do Compassu je dočasně nedostupné, zkuste to za chvíli");
++        }
++        return result.Status switch
++        {
++            CompassCallStatus.Ok => new CompassSearchResult(CompassSearchStatus.Ok, ParseClients(result.Result)),
++            CompassCallStatus.Unauthorized => Reconnect(),
++            CompassCallStatus.RateLimited => new CompassSearchResult(CompassSearchStatus.RateLimited, []),
++            _ => new CompassSearchResult(CompassSearchStatus.Failed, [], result.Message)
++        };
++
++        CompassSearchResult Reconnect()
++        {
++            sink.MarkNeedsReconnect();
++            return new CompassSearchResult(CompassSearchStatus.ReconnectRequired, []);
++        }
++    }
++
++    /// <summary>
++    /// Stores the confirmation, queues and processes the call once; returns its outbox state. Throws <see cref="InvalidOperationException"/>
++    /// when the feature is off or the draft is incomplete, and <see cref="CallWriteExpiredException"/> for a call older than an earlier
++    /// retention purge; in those cases nothing is stored or sent.
++    /// </summary>
++    public async Task<OutboxState?> ConfirmAndSendAsync(CompassCallDraft draft, CancellationToken cancellationToken)
++    {
++        if (!settings.CompassWriteBackEnabled)
++            throw new InvalidOperationException("Zápis do Compassu je vypnutý (Nastavení → Obecné).");
++        var key = draft.Event.DurableKey;
++        var existing = store.Get(key);
++        var reconfirm = existing is not null && CanReconfirm(key);
++        if (existing is null || reconfirm)
++            store.SaveConfirmation(draft.Confirm(time.GetUtcNow(), DateOnly.FromDateTime(time.GetLocalNow().DateTime)));
++
++        if (await outbox.EnqueueAsync(draft.Event).ConfigureAwait(false) == EnqueueResult.Expired)
++        {
++            if (store.Get(key)?.RemoteEntryId is not null)
++                return OutboxState.Done;
++            store.RemoveUnsent(key);
++            throw new CallWriteExpiredException();
++        }
++        if (existing is null || reconfirm)
++            await outbox.RequeueFailedAsync(key).ConfigureAwait(false);
++        await outbox.ProcessAsync(sink, cancellationToken).ConfigureAwait(false);
++        // Reconcile said "safe to replay" (NotFound): the one confirm may finish now; the replay reuses the same idempotency key.
++        if (GetOutboxEntry(key) is { State: OutboxState.Pending, LastError: nameof(SinkOutcome.NotFound) })
++            await outbox.ProcessAsync(sink, cancellationToken).ConfigureAwait(false);
++        return GetEffectiveState(key);
++    }
++
++    public OutboxEntry? GetOutboxEntry(string durableKey) => outbox.Snapshot().FirstOrDefault(e => e.Event.DurableKey == durableKey);
++
++    public OutboxState? GetEffectiveState(string durableKey) =>
++        GetOutboxEntry(durableKey)?.State ?? (store.Get(durableKey)?.RemoteEntryId is not null ? OutboxState.Done : null);
++
++    /// <summary>
++    /// Retention (F15): purges finished entries of the Compass outbox, then the confirmations of calls no longer queued (written ones
++    /// stay as tombstones without number, name or text). 0 or an unsupported value keeps everything.
++    /// </summary>
++    public async Task<int> PurgeAsync(int retentionDays)
++    {
++        retentionDays = ExportRetention.Normalize(retentionDays);
++        if (retentionDays <= 0)
++            return 0;
++        await outbox.PurgeDoneAsync(retentionDays).ConfigureAwait(false);
++        var queued = outbox.Snapshot().Select(e => e.Event.DurableKey).ToHashSet(StringComparer.Ordinal);
++        return store.PurgeBefore(time.GetUtcNow().AddDays(-retentionDays), queued);
++    }
++
++    /// <summary>
++    /// Reads clients from a <c>search_clients</c> result. The exact result shape is not documented (UNVERIFIED), so this accepts an
++    /// array at the root or in the first array-valued property, and per item a company id (<c>company_id</c>, <c>companyId</c>,
++    /// <c>hubspot_company_id</c>, <c>id</c>) and a name (<c>nazev</c>, <c>name</c>, <c>jmeno</c>). Items without a valid id are skipped.
++    /// </summary>
++    internal static IReadOnlyList<CompassClient> ParseClients(JsonNode? result)
++    {
++        var items = result as JsonArray
++            ?? (result as JsonObject)?.Select(p => p.Value).OfType<JsonArray>().FirstOrDefault();
++        if (items is null)
++            return [];
++        var clients = new List<CompassClient>();
++        foreach (var item in items.OfType<JsonObject>())
++        {
++            var id = First(item, "company_id", "companyId", "hubspot_company_id", "id");
++            if (id is null || id.Length > 40 || !id.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-'))
++                continue;
++            var name = First(item, "nazev", "name", "jmeno") ?? id;
++            var detail = First(item, "domena", "domain");
++            var client = new CompassClient(id, name, detail);
++            if (!clients.Any(c => c.CompanyId == id))
++                clients.Add(client);
++        }
++        return clients;
++    }
++
++    private static string? First(JsonObject item, params string[] names)
++    {
++        foreach (var name in names)
++        {
++            if (item[name] is JsonValue v)
++            {
++                if (v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
++                    return s.Trim();
++                if (v.TryGetValue<long>(out var n))
++                    return n.ToString(System.Globalization.CultureInfo.InvariantCulture);
++            }
++        }
++        return null;
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/Compass/CompassCallSink.cs b/src/Sefirah/Services/Integrations/Compass/CompassCallSink.cs
+new file mode 100644
+index 0000000..c312a6e
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/Compass/CompassCallSink.cs
+@@ -0,0 +1,143 @@
++using System.Globalization;
++using System.Text.Json.Nodes;
++using Sefirah.Data.Models;
++
++namespace Sefirah.Services.Integrations.Compass;
++
++/// <summary>
++/// Writes a user-confirmed call to Compass with the MCP tool <c>log_client_contact</c> (channel = call), through the durable
++/// <see cref="CallOutbox"/>. Never sends anything without a <see cref="CompassCallConfirmation"/> in the store or while the setting is off.
++/// <para>Idempotency: every request of one confirmation carries the same <c>idempotency_key</c>; Compass treats a repeat within 24 h as a
++/// no-op that returns the original answer. Compass entries are append-only, so once <c>zapis_id</c> is known a newer version of the same
++/// call (e.g. a re-imported duration) is not logged again. Compass has no lookup by key, so <see cref="ReconcileAsync"/> cannot search:
++/// within <see cref="ReplayWindow"/> of the first attempt it reports NotFound, which makes the outbox send once more with the SAME key
++/// (a safe replay, not a blind retry); later the entry stays Unknown until a person checks the client's history in Compass.</para>
++/// <para>401 = sign in again, 429 = wait Retry-After, token endpoint unavailable = try later; all keep the entry Pending (Deferred). Timeout, transport failure or 5xx = Unknown.
++/// A tool error (validation, client not found, no permission) = Rejected; it is never re-sent automatically. A JSON-RPC internal or
++/// server-defined error may follow a committed write, so it is Unknown (same-key replay), not Rejected.</para>
++/// </summary>
++public sealed class CompassCallSink(CompassMcpClient mcp, CompassOAuthClient auth, ICompassSettings settings, CompassWriteStore store, TimeProvider? timeProvider = null) : ICallEventSink
++{
++    public const string ToolName = "log_client_contact";
++    /// <summary>Compass keeps an idempotency key for 24 h; one hour of margin for clock skew and request time.</summary>
++    public static readonly TimeSpan ReplayWindow = TimeSpan.FromHours(23);
++    private static readonly TimeSpan DefaultRetryAfter = TimeSpan.FromSeconds(30);
++
++    private readonly TimeProvider time = timeProvider ?? TimeProvider.System;
++    private DateTimeOffset retryNotBefore = DateTimeOffset.MinValue;
++    private bool needsReconnect;
++
++    public CompassConnectionState State =>
++        !settings.CompassWriteBackEnabled ? CompassConnectionState.Disabled
++        : !auth.IsConnected ? CompassConnectionState.NotConnected
++        : needsReconnect ? CompassConnectionState.NeedsReconnect
++        : CompassConnectionState.Ready;
++
++    /// <summary>Called after a successful sign-in.</summary>
++    public void ResetConnectionState() => needsReconnect = false;
++
++    /// <summary>A read (client search) found that sign-in is needed.</summary>
++    public void MarkNeedsReconnect() => needsReconnect = true;
++
++    public async Task<SinkOutcome> SendAsync(CallEvent callEvent, CancellationToken cancellationToken)
++    {
++        var record = store.Get(callEvent.DurableKey);
++        if (record is null)
++            return SinkOutcome.Rejected; // not confirmed by the user: never sent
++        if (record.RemoteEntryId is not null)
++            return SinkOutcome.Delivered;
++        if (State != CompassConnectionState.Ready && State != CompassConnectionState.NeedsReconnect)
++            return SinkOutcome.Deferred; // off or not signed in: nothing leaves the device
++        if (time.GetUtcNow() < retryNotBefore)
++            return SinkOutcome.Deferred;
++
++        var previousAttempt = record.FirstSendAttemptUtc;
++        // Persist the attempt before the request: after a crash or timeout the replay window is known.
++        record = record with { FirstSendAttemptUtc = previousAttempt ?? time.GetUtcNow() };
++        store.Update(record);
++
++        CompassToolResult result;
++        try
++        {
++            // A timeout or transport failure propagates: the outbox marks the entry Unknown and only reconciles it.
++            result = await mcp.CallToolAsync(ToolName, BuildArguments(record), cancellationToken).ConfigureAwait(false);
++        }
++        catch (CompassReconnectRequiredException)
++        {
++            needsReconnect = true;
++            store.Update(record with { FirstSendAttemptUtc = previousAttempt }); // nothing was sent
++            return SinkOutcome.Deferred;
++        }
++        catch (CompassTokenUnavailableException)
++        {
++            // The token endpoint failed before the tool ran (or after Compass refused it with 401): nothing was sent, so the
++            // replay window does not start and the write stays Pending instead of Unknown.
++            store.Update(record with { FirstSendAttemptUtc = previousAttempt });
++            return SinkOutcome.Deferred;
++        }
++
++        switch (result.Status)
++        {
++            case CompassCallStatus.Ok:
++                needsReconnect = false;
++                store.Update(record with { RemoteEntryId = ReadEntryId(result.Result) ?? "?" });
++                return SinkOutcome.Delivered;
++            case CompassCallStatus.Unauthorized:
++                needsReconnect = true;
++                store.Update(record with { FirstSendAttemptUtc = previousAttempt }); // refused before the tool ran
++                return SinkOutcome.Deferred;
++            case CompassCallStatus.RateLimited:
++                retryNotBefore = time.GetUtcNow() + (result.RetryAfter is { } wait && wait > TimeSpan.Zero ? wait : DefaultRetryAfter);
++                store.Update(record with { FirstSendAttemptUtc = previousAttempt });
++                return SinkOutcome.Deferred;
++            case CompassCallStatus.ToolError:
++                store.Update(record with { RejectReason = Shorten(result.Message) });
++                return SinkOutcome.Rejected;
++            default:
++                return SinkOutcome.Unknown; // 5xx: the write may have been committed
++        }
++    }
++
++    public Task<SinkOutcome> ReconcileAsync(CallEvent callEvent, CancellationToken cancellationToken)
++    {
++        var record = store.Get(callEvent.DurableKey);
++        SinkOutcome outcome;
++        if (record is null)
++            outcome = SinkOutcome.NotFound; // nothing is ever written without a confirmation
++        else if (record.RemoteEntryId is not null)
++            outcome = SinkOutcome.Delivered;
++        else if (record.FirstSendAttemptUtc is not { } first)
++            outcome = SinkOutcome.NotFound;
++        else
++            outcome = time.GetUtcNow() - first < ReplayWindow ? SinkOutcome.NotFound : SinkOutcome.Unknown;
++        return Task.FromResult(outcome);
++    }
++
++    internal static JsonObject BuildArguments(CompassWriteRecord record)
++    {
++        var c = record.Confirmation;
++        var args = new JsonObject
++        {
++            ["company_id"] = c.Client.CompanyId,
++            ["text"] = c.Text,
++            ["channel"] = "call",
++            ["idempotency_key"] = CompassCallDraft.IdempotencyKey(record.DurableKey, record.Revision),
++            ["occurred_at"] = c.Event.StartUtc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
++        };
++        if (c.NextStep is { } step)
++            args["next_step"] = new JsonObject
++            {
++                ["text"] = step.Text,
++                ["due"] = step.Due.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
++                ["turn"] = step.Turn == CompassTurn.Client ? "client" : "me"
++            };
++        return args;
++    }
++
++    private static string? ReadEntryId(JsonNode? result) =>
++        result is JsonObject o && o["zapis_id"] is JsonValue v
++            ? (v.TryGetValue<string>(out var s) ? s : v.TryGetValue<long>(out var n) ? n.ToString(CultureInfo.InvariantCulture) : null)
++            : null;
++
++    private static string? Shorten(string? message) => message is null ? null : message.Length <= 300 ? message : message[..300];
++}
+diff --git a/src/Sefirah/Services/Integrations/Compass/CompassContracts.cs b/src/Sefirah/Services/Integrations/Compass/CompassContracts.cs
+new file mode 100644
+index 0000000..4a94194
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/Compass/CompassContracts.cs
+@@ -0,0 +1,46 @@
++namespace Sefirah.Services.Integrations.Compass;
++
++/// <summary>One HTTP request to compass.basetools.cz. <see cref="ToString"/> never prints the token or the body.</summary>
++public sealed record CompassHttpRequest(
++    string Method,
++    string Url,
++    string? BearerToken = null,
++    string? JsonBody = null,
++    IReadOnlyDictionary<string, string>? Form = null,
++    IReadOnlyDictionary<string, string>? Headers = null)
++{
++    public override string ToString() => $"{Method} {Url}";
++}
++
++/// <param name="SessionId">The <c>Mcp-Session-Id</c> response header, if any.</param>
++public sealed record CompassHttpResponse(int StatusCode, string Body, string? ContentType = null, TimeSpan? RetryAfter = null, string? SessionId = null);
++
++/// <summary>
++/// HTTP seam so tests never reach Compass. Implementations never log tokens or bodies (both may hold secrets or personal data).
++/// A timeout surfaces as <see cref="TimeoutException"/>, a transport failure as <see cref="System.Net.Http.HttpRequestException"/>.
++/// </summary>
++public interface ICompassHttp
++{
++    Task<CompassHttpResponse> SendAsync(CompassHttpRequest request, CancellationToken cancellationToken);
++}
++
++/// <summary>User setting; off by default, so nothing is ever sent to Compass until the user turns it on and signs in.</summary>
++public interface ICompassSettings
++{
++    bool CompassWriteBackEnabled { get; set; }
++}
++
++public enum CompassConnectionState { Disabled, NotConnected, Ready, NeedsReconnect }
++
++/// <summary>A Compass client the call can be logged to. <see cref="CompanyId"/> is the HubSpot company id Compass uses.</summary>
++/// <param name="Detail">UI-only hint from the search (domain, matched account); never sent.</param>
++public sealed record CompassClient(string CompanyId, string Name, string? Detail = null);
++
++/// <summary>Compass sign-in is needed again (no refresh token, or Compass refused it).</summary>
++public sealed class CompassReconnectRequiredException() : Exception("Compass sign-in required.");
++
++/// <summary>
++/// The token endpoint could not issue an access token (timeout, transport failure, 5xx, 429). Thrown only before a tool request or
++/// after one Compass refused with 401, so no tool call has run: a write is deferred, never treated as possibly committed.
++/// </summary>
++public sealed class CompassTokenUnavailableException(Exception? inner = null) : Exception("Compass token endpoint unavailable.", inner);
+diff --git a/src/Sefirah/Services/Integrations/Compass/CompassMcpClient.cs b/src/Sefirah/Services/Integrations/Compass/CompassMcpClient.cs
+new file mode 100644
+index 0000000..56f8c40
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/Compass/CompassMcpClient.cs
+@@ -0,0 +1,194 @@
++using System.Text.Json;
++using System.Text.Json.Nodes;
++
++namespace Sefirah.Services.Integrations.Compass;
++
++public enum CompassCallStatus { Ok, ToolError, Unauthorized, RateLimited, ServerError }
++
++/// <param name="Result">Structured tool result (<c>structuredContent</c>, or the first text block parsed as JSON); null when absent.</param>
++/// <param name="Message">Tool error text for the UI (may contain client data: show it, never log it).</param>
++public sealed record CompassToolResult(CompassCallStatus Status, JsonNode? Result = null, string? Message = null, TimeSpan? RetryAfter = null);
++
++/// <summary>
++/// Minimal MCP client (Streamable HTTP, JSON-RPC 2.0) for <see cref="CompassOAuthClient.Resource"/>: <c>initialize</c>, then
++/// <c>tools/call</c>. A 401 is answered once with a forced token refresh and a repeat of the same request (a 401 is refused before
++/// the tool runs, and writes carry an idempotency key anyway). Timeouts and transport failures propagate to the caller.
++/// </summary>
++public sealed class CompassMcpClient(ICompassHttp http, CompassOAuthClient auth)
++{
++    public const string ProtocolVersion = "2025-06-18";
++    private readonly SemaphoreSlim gate = new(1, 1);
++    private string? sessionId;
++    private bool initialized;
++    private bool versionAccepted;
++    private int nextId = 1;
++
++    /// <summary>Calls one tool. Throws <see cref="CompassReconnectRequiredException"/> when no valid sign-in exists.</summary>
++    public async Task<CompassToolResult> CallToolAsync(string name, JsonObject arguments, CancellationToken cancellationToken)
++    {
++        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
++        try
++        {
++            var token = await auth.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
++            var refreshed = false;
++            var reinitialized = false;
++            while (true)
++            {
++                if (!initialized)
++                {
++                    var init = await InitializeAsync(token, cancellationToken).ConfigureAwait(false);
++                    if (init.StatusCode == 401 && !refreshed)
++                    {
++                        token = await auth.GetAccessTokenAsync(cancellationToken, forceRefresh: true).ConfigureAwait(false);
++                        refreshed = true;
++                        continue;
++                    }
++                    if (Failure(init) is { } initFailure)
++                        return initFailure;
++                }
++
++                var id = nextId++;
++                var request = new JsonObject
++                {
++                    ["jsonrpc"] = "2.0",
++                    ["id"] = id,
++                    ["method"] = "tools/call",
++                    ["params"] = new JsonObject { ["name"] = name, ["arguments"] = arguments.DeepClone() }
++                };
++                var response = await PostAsync(request.ToJsonString(), token, cancellationToken).ConfigureAwait(false);
++                if (response.StatusCode == 401 && !refreshed)
++                {
++                    token = await auth.GetAccessTokenAsync(cancellationToken, forceRefresh: true).ConfigureAwait(false);
++                    refreshed = true;
++                    initialized = false;
++                    sessionId = null;
++                    continue;
++                }
++                if (response.StatusCode == 404 && sessionId is not null && !reinitialized)
++                {
++                    // Session ended on the server (Streamable HTTP): start a new one and repeat once.
++                    reinitialized = true;
++                    initialized = false;
++                    sessionId = null;
++                    continue;
++                }
++                return Failure(response) ?? ReadToolResult(response, id);
++            }
++        }
++        finally
++        {
++            gate.Release();
++        }
++    }
++
++    private async Task<CompassHttpResponse> InitializeAsync(string token, CancellationToken cancellationToken)
++    {
++        sessionId = null;
++        versionAccepted = false;
++        var init = new JsonObject
++        {
++            ["jsonrpc"] = "2.0",
++            ["id"] = nextId++,
++            ["method"] = "initialize",
++            ["params"] = new JsonObject
++            {
++                ["protocolVersion"] = ProtocolVersion,
++                ["capabilities"] = new JsonObject(),
++                ["clientInfo"] = new JsonObject { ["name"] = CompassOAuthClient.ClientName, ["version"] = "1" }
++            }
++        };
++        var response = await PostAsync(init.ToJsonString(), token, cancellationToken).ConfigureAwait(false);
++        if (response.StatusCode is < 200 or >= 300)
++            return response;
++        sessionId = response.SessionId;
++        versionAccepted = true; // MCP: the header goes on every request after initialize, including notifications/initialized
++        var notified = await PostAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""", token, cancellationToken).ConfigureAwait(false);
++        if (notified.StatusCode is < 200 or >= 300)
++            return notified;
++        initialized = true;
++        return response;
++    }
++
++    private Task<CompassHttpResponse> PostAsync(string body, string token, CancellationToken cancellationToken)
++    {
++        var headers = new Dictionary<string, string> { ["Accept"] = "application/json, text/event-stream" };
++        if (sessionId is not null)
++            headers["Mcp-Session-Id"] = sessionId;
++        if (versionAccepted)
++            headers["MCP-Protocol-Version"] = ProtocolVersion;
++        return http.SendAsync(new CompassHttpRequest("POST", CompassOAuthClient.Resource, token, body, Headers: headers), cancellationToken);
++    }
++
++    private static CompassToolResult? Failure(CompassHttpResponse response) => response.StatusCode switch
++    {
++        >= 200 and < 300 => null,
++        401 => new CompassToolResult(CompassCallStatus.Unauthorized),
++        429 => new CompassToolResult(CompassCallStatus.RateLimited, RetryAfter: response.RetryAfter),
++        >= 500 => new CompassToolResult(CompassCallStatus.ServerError),
++        _ => new CompassToolResult(CompassCallStatus.ToolError, Message: $"HTTP {response.StatusCode}") // 400, 403 insufficient scope, 404
++    };
++
++    /// <summary>Reads the JSON-RPC response with <paramref name="id"/> from a JSON body or a <c>text/event-stream</c> body.</summary>
++    internal static CompassToolResult ReadToolResult(CompassHttpResponse response, int id)
++    {
++        var message = FindMessage(response, id);
++        if (message is null)
++            return new CompassToolResult(CompassCallStatus.ServerError, Message: "Neplatná odpověď serveru.");
++        if (message["error"] is JsonObject error)
++        {
++            var errorMessage = error["message"] is JsonValue m && m.TryGetValue<string>(out var em) ? em : null;
++            // Only codes that mean "the request was never executed" are a definite refusal. -32603 Internal error and any server-defined
++            // code may come after the write was committed: ServerError, so the sink reports Unknown and replays with the SAME key.
++            var code = error["code"] is JsonValue c && c.TryGetValue<int>(out var ec) ? ec : (int?)null;
++            return new CompassToolResult(code is -32700 or -32600 or -32601 or -32602 ? CompassCallStatus.ToolError : CompassCallStatus.ServerError, Message: errorMessage);
++        }
++        if (message["result"] is not JsonObject result)
++            return new CompassToolResult(CompassCallStatus.ServerError, Message: "Neplatná odpověď serveru.");
++
++        string? text = null;
++        if (result["content"] is JsonArray content)
++            text = content.OfType<JsonObject>().Where(c => (string?)c["type"] == "text").Select(c => (string?)c["text"]).FirstOrDefault(t => t is not null);
++        if (result["isError"] is JsonValue isError && isError.TryGetValue<bool>(out var failed) && failed)
++            return new CompassToolResult(CompassCallStatus.ToolError, Message: text);
++        var structured = result["structuredContent"]?.DeepClone() ?? TryParse(text);
++        return new CompassToolResult(CompassCallStatus.Ok, structured, text);
++    }
++
++    private static JsonObject? FindMessage(CompassHttpResponse response, int id)
++    {
++        IEnumerable<string> payloads = response.ContentType?.Contains("text/event-stream", StringComparison.OrdinalIgnoreCase) == true
++            ? SseData(response.Body)
++            : [response.Body];
++        foreach (var payload in payloads)
++        {
++            if (TryParse(payload) is JsonObject message && message["id"] is JsonValue v && v.TryGetValue<int>(out var messageId) && messageId == id)
++                return message;
++        }
++        return null;
++    }
++
++    private static IEnumerable<string> SseData(string body)
++    {
++        var data = new List<string>();
++        foreach (var raw in body.Replace("\r\n", "\n").Split('\n'))
++        {
++            if (raw.Length == 0)
++            {
++                if (data.Count > 0) yield return string.Join('\n', data);
++                data.Clear();
++            }
++            else if (raw.StartsWith("data:", StringComparison.Ordinal))
++            {
++                data.Add(raw[5..].TrimStart(' '));
++            }
++        }
++        if (data.Count > 0) yield return string.Join('\n', data);
++    }
++
++    private static JsonNode? TryParse(string? text)
++    {
++        if (string.IsNullOrWhiteSpace(text)) return null;
++        try { return JsonNode.Parse(text); }
++        catch (JsonException) { return null; }
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/Compass/CompassOAuthClient.cs b/src/Sefirah/Services/Integrations/Compass/CompassOAuthClient.cs
+new file mode 100644
+index 0000000..97e5543
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/Compass/CompassOAuthClient.cs
+@@ -0,0 +1,270 @@
++using System.Net.Http;
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json;
++using System.Text.Json.Nodes;
++using System.Text.RegularExpressions;
++using Sefirah.Services.Integrations.GoogleContacts;
++
++namespace Sefirah.Services.Integrations.Compass;
++
++/// <summary>
++/// OAuth 2.1 sign-in to the Compass MCP server as a native public client: dynamic client registration (RFC 7591), PKCE S256 and a
++/// loopback redirect (RFC 8252), the same pattern as <see cref="GoogleOAuthClient"/>. Endpoints come from Compass's published
++/// metadata (<c>/.well-known/oauth-authorization-server</c>, read 2026-12-03). The client registers under its own name
++/// "Sefirah"; it never presents itself as another application. The interactive part runs only from <see cref="ConnectAsync"/>.
++/// The client id and refresh token live in the platform credential store, access tokens only in memory. Nothing is logged.
++/// </summary>
++public sealed partial class CompassOAuthClient(ISecretStore secrets, ICompassHttp http, TimeProvider time, IAuthorizationCodeReceiver receiver, IBrowserLauncher browser)
++{
++    public const string Issuer = "https://compass.basetools.cz";
++    public const string AuthorizationEndpoint = Issuer + "/oauth/authorize";
++    public const string TokenEndpoint = Issuer + "/oauth/token";
++    public const string RegistrationEndpoint = Issuer + "/oauth/register";
++    public const string RevocationEndpoint = Issuer + "/oauth/revoke";
++    /// <summary>The protected resource (RFC 8707 <c>resource</c> parameter) and the MCP endpoint.</summary>
++    public const string Resource = Issuer + "/api/mcp";
++    public const string Scope = "kompas.read kompas.write offline_access";
++    public const string ClientName = "Sefirah";
++    public const string RefreshTokenKey = "Sefirah.Compass.RefreshToken";
++    public const string ClientIdKey = "Sefirah.Compass.ClientId";
++    private static readonly TimeSpan SignInTimeout = TimeSpan.FromMinutes(5);
++    private static readonly TimeSpan ExpirySkew = TimeSpan.FromSeconds(60);
++
++    private readonly SemaphoreSlim gate = new(1, 1);
++    private string? accessToken;
++    private DateTimeOffset accessTokenExpiresUtc;
++
++    public bool IsAvailable => secrets.IsAvailable;
++
++    public bool IsConnected => secrets.IsAvailable && !string.IsNullOrEmpty(secrets.Get(RefreshTokenKey)) && !string.IsNullOrEmpty(secrets.Get(ClientIdKey));
++
++    public static Uri BuildAuthorizationUrl(string clientId, string redirectUri, string codeChallenge, string state)
++    {
++        var query = string.Join("&", new Dictionary<string, string>
++        {
++            ["response_type"] = "code",
++            ["client_id"] = clientId,
++            ["redirect_uri"] = redirectUri,
++            ["scope"] = Scope,
++            ["state"] = state,
++            ["code_challenge"] = codeChallenge,
++            ["code_challenge_method"] = "S256",
++            ["resource"] = Resource,
++        }.Select(kv => $"{kv.Key}={Uri.EscapeDataString(kv.Value)}"));
++        return new Uri($"{AuthorizationEndpoint}?{query}");
++    }
++
++    /// <summary>Interactive sign-in. Call only from an explicit user action (Settings → Připojit Compass).</summary>
++    public async Task<ConnectResult> ConnectAsync(CancellationToken cancellationToken)
++    {
++        if (!secrets.IsAvailable) return new ConnectResult(ConnectStatus.NotConfigured);
++        var redirectUri = receiver.RedirectUri;
++
++        // A fresh registration per sign-in: the loopback port changes, and Compass's acceptance of a port wildcard is unverified.
++        CompassHttpResponse registration;
++        try
++        {
++            registration = await http.SendAsync(new CompassHttpRequest("POST", RegistrationEndpoint, JsonBody: JsonSerializer.Serialize(new Dictionary<string, object>
++            {
++                ["client_name"] = ClientName,
++                ["redirect_uris"] = new[] { redirectUri },
++                ["grant_types"] = new[] { "authorization_code", "refresh_token" },
++                ["response_types"] = new[] { "code" },
++                ["token_endpoint_auth_method"] = "none",
++                ["scope"] = Scope,
++            })), cancellationToken);
++        }
++        catch (Exception ex) when (ex is TimeoutException or HttpRequestException)
++        {
++            await StopListenerAsync();
++            return new ConnectResult(ConnectStatus.Failed, "REGISTER_TRANSPORT");
++        }
++        catch (OperationCanceledException)
++        {
++            await StopListenerAsync();
++            throw;
++        }
++        if (registration.StatusCode is not (200 or 201))
++        {
++            await StopListenerAsync();
++            return new ConnectResult(ConnectStatus.Failed, $"REGISTER_{registration.StatusCode}");
++        }
++        var clientId = ReadString(TryParse(registration.Body), "client_id");
++        if (string.IsNullOrEmpty(clientId))
++        {
++            await StopListenerAsync();
++            return new ConnectResult(ConnectStatus.Failed, "REGISTER_NO_CLIENT_ID");
++        }
++
++        var verifier = GoogleOAuthClient.CreateCodeVerifier();
++        var state = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
++        var url = BuildAuthorizationUrl(clientId, redirectUri, GoogleOAuthClient.CreateCodeChallenge(verifier), state);
++
++        AuthorizationCallback callback;
++        try
++        {
++            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
++            timeout.CancelAfter(SignInTimeout);
++            var wait = receiver.WaitForCallbackAsync(url, timeout.Token);
++            bool opened;
++            try { opened = await browser.OpenAsync(url); }
++            catch (Exception) { opened = false; }
++            if (!opened)
++            {
++                timeout.Cancel();
++                try { await wait; } catch (Exception) { /* cancelled listener */ }
++                return new ConnectResult(ConnectStatus.Failed, "BROWSER");
++            }
++            callback = await wait;
++        }
++        catch (OperationCanceledException) { return new ConnectResult(ConnectStatus.Cancelled); }
++
++        if (callback.Error is { } error)
++            return error == "access_denied"
++                ? new ConnectResult(ConnectStatus.Cancelled, "CONSENT_DENIED")
++                : new ConnectResult(ConnectStatus.Failed, "AUTHORIZE_" + (ErrorCode().IsMatch(error) ? error.ToUpperInvariant() : "ERROR"));
++        if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(callback.State ?? ""), Encoding.UTF8.GetBytes(state)))
++            return new ConnectResult(ConnectStatus.Failed, "STATE_MISMATCH");
++        // Compass advertises authorization_response_iss_parameter_supported, so RFC 9207 §2.4 requires iss: missing or different = refuse.
++        if (callback.Iss is null)
++            return new ConnectResult(ConnectStatus.Failed, "MISSING_ISS");
++        if (callback.Iss != Issuer)
++            return new ConnectResult(ConnectStatus.Failed, "ISSUER_MISMATCH");
++        if (string.IsNullOrEmpty(callback.Code)) return new ConnectResult(ConnectStatus.Failed, "NO_CODE");
++
++        CompassHttpResponse response;
++        try
++        {
++            response = await http.SendAsync(new CompassHttpRequest("POST", TokenEndpoint, Form: new Dictionary<string, string>
++            {
++                ["grant_type"] = "authorization_code",
++                ["code"] = callback.Code,
++                ["redirect_uri"] = redirectUri,
++                ["client_id"] = clientId,
++                ["code_verifier"] = verifier,
++                ["resource"] = Resource,
++            }), cancellationToken);
++        }
++        catch (Exception ex) when (ex is TimeoutException or HttpRequestException) { return new ConnectResult(ConnectStatus.Failed, "TOKEN_TRANSPORT"); }
++        if (response.StatusCode != 200) return new ConnectResult(ConnectStatus.Failed, $"TOKEN_{response.StatusCode}");
++
++        var json = TryParse(response.Body);
++        var refresh = ReadString(json, "refresh_token");
++        if (string.IsNullOrEmpty(refresh)) return new ConnectResult(ConnectStatus.Failed, "NO_REFRESH_TOKEN");
++        await gate.WaitAsync(cancellationToken);
++        try
++        {
++            secrets.Set(ClientIdKey, clientId);
++            secrets.Set(RefreshTokenKey, refresh);
++            CacheAccessToken(json);
++        }
++        finally { gate.Release(); }
++        return new ConnectResult(ConnectStatus.Connected);
++    }
++
++    /// <summary>
++    /// Reading <see cref="IAuthorizationCodeReceiver.RedirectUri"/> opens the loopback listener. When the sign-in ends before the browser
++    /// step, a wait with an already-cancelled token closes it again instead of leaving 127.0.0.1 open until the next sign-in.
++    /// </summary>
++    private async Task StopListenerAsync()
++    {
++        try { await receiver.WaitForCallbackAsync(new Uri(AuthorizationEndpoint), new CancellationToken(canceled: true)); }
++        catch (Exception) { /* cancelled listener */ }
++    }
++
++    /// <summary>Removes local credentials (always), then asks Compass once to revoke the refresh token (best effort, nothing logged).</summary>
++    public async Task DisconnectAsync(CancellationToken cancellationToken)
++    {
++        string? refresh, clientId;
++        await gate.WaitAsync(cancellationToken);
++        try
++        {
++            accessToken = null;
++            refresh = secrets.IsAvailable ? secrets.Get(RefreshTokenKey) : null;
++            clientId = secrets.IsAvailable ? secrets.Get(ClientIdKey) : null;
++            secrets.Remove(RefreshTokenKey);
++            secrets.Remove(ClientIdKey);
++        }
++        finally { gate.Release(); }
++
++        if (string.IsNullOrEmpty(refresh) || string.IsNullOrEmpty(clientId)) return;
++        try
++        {
++            await http.SendAsync(new CompassHttpRequest("POST", RevocationEndpoint, Form: new Dictionary<string, string>
++            {
++                ["token"] = refresh,
++                ["token_type_hint"] = "refresh_token",
++                ["client_id"] = clientId,
++            }), cancellationToken);
++        }
++        catch (Exception) { /* best effort; the user can also revoke in Compass → Moje tokeny → Připojené aplikace */ }
++    }
++
++    /// <summary>
++    /// Valid access token, refreshing when needed. Throws <see cref="CompassReconnectRequiredException"/> when sign-in is needed and
++    /// <see cref="CompassTokenUnavailableException"/> when the token endpoint fails otherwise (timeout, transport, 5xx, 429).
++    /// </summary>
++    public async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken, bool forceRefresh = false)
++    {
++        await gate.WaitAsync(cancellationToken);
++        try
++        {
++            if (!forceRefresh && accessToken is not null && time.GetUtcNow() < accessTokenExpiresUtc - ExpirySkew)
++                return accessToken;
++
++            accessToken = null;
++            var refresh = secrets.IsAvailable ? secrets.Get(RefreshTokenKey) : null;
++            var clientId = secrets.IsAvailable ? secrets.Get(ClientIdKey) : null;
++            if (string.IsNullOrEmpty(refresh) || string.IsNullOrEmpty(clientId)) throw new CompassReconnectRequiredException();
++
++            CompassHttpResponse response;
++            try
++            {
++                response = await http.SendAsync(new CompassHttpRequest("POST", TokenEndpoint, Form: new Dictionary<string, string>
++                {
++                    ["grant_type"] = "refresh_token",
++                    ["refresh_token"] = refresh,
++                    ["client_id"] = clientId,
++                    ["resource"] = Resource,
++                }), cancellationToken);
++            }
++            catch (Exception ex) when (ex is TimeoutException or HttpRequestException) { throw new CompassTokenUnavailableException(ex); }
++            if (response.StatusCode is 400 or 401)
++            {
++                // invalid_grant: revoked, expired (30 days unused) or the user lost the MCP permission. Sign in again.
++                secrets.Remove(RefreshTokenKey);
++                throw new CompassReconnectRequiredException();
++            }
++            if (response.StatusCode != 200) throw new CompassTokenUnavailableException();
++
++            var json = TryParse(response.Body);
++            if (ReadString(json, "refresh_token") is { Length: > 0 } rotated)
++                secrets.Set(RefreshTokenKey, rotated); // refresh token rotation (OAuth 2.1 public clients)
++            CacheAccessToken(json);
++            return accessToken ?? throw new CompassReconnectRequiredException();
++        }
++        finally { gate.Release(); }
++    }
++
++    private void CacheAccessToken(JsonNode? json)
++    {
++        var token = ReadString(json, "access_token");
++        if (string.IsNullOrEmpty(token)) return;
++        var seconds = json?["expires_in"] is JsonValue v && v.TryGetValue<int>(out var s) ? s : 3600;
++        accessToken = token;
++        accessTokenExpiresUtc = time.GetUtcNow().AddSeconds(seconds);
++    }
++
++    private static string? ReadString(JsonNode? json, string name) =>
++        json is JsonObject o && o[name] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
++
++    private static JsonNode? TryParse(string body)
++    {
++        try { return JsonNode.Parse(body); }
++        catch (JsonException) { return null; }
++    }
++
++    [GeneratedRegex("^[a-z_]{1,40}$")]
++    private static partial Regex ErrorCode();
++}
+diff --git a/src/Sefirah/Services/Integrations/Compass/CompassWriteStore.cs b/src/Sefirah/Services/Integrations/Compass/CompassWriteStore.cs
+new file mode 100644
+index 0000000..9413da8
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/Compass/CompassWriteStore.cs
+@@ -0,0 +1,131 @@
++using System.Text.Json;
++using System.Text.Json.Serialization;
++
++namespace Sefirah.Services.Integrations.Compass;
++
++/// <param name="Revision">Confirmation revision, part of the idempotency key; increases only when a rejected write is confirmed again.</param>
++/// <param name="RemoteEntryId">Compass <c>zapis_id</c> once written.</param>
++/// <param name="FirstSendAttemptUtc">Written before the first request with this revision's key; Compass keeps a key for 24 h.</param>
++/// <param name="RejectReason">Compass's refusal text, shown in the UI only (may contain client data; never logged).</param>
++public sealed record CompassWriteRecord(string DurableKey, CompassCallConfirmation Confirmation, int Revision, string? RemoteEntryId, DateTimeOffset? FirstSendAttemptUtc, string? RejectReason = null);
++
++/// <summary>
++/// Durable per-call Compass confirmations, keyed by the call's durable key (separate from the HubSpot <see cref="CallWriteStore"/>:
++/// one call may be written to both). JSON file, atomic replace on every change; a file that cannot be read throws
++/// <see cref="CallWriteStoreException"/> and is never overwritten. Holds numbers and notes, never tokens.
++/// </summary>
++public sealed class CompassWriteStore(string filePath)
++{
++    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
++    private readonly object sync = new();
++    private Dictionary<string, CompassWriteRecord>? records;
++
++    public CompassWriteRecord? Get(string durableKey)
++    {
++        lock (sync)
++            return Load().GetValueOrDefault(durableKey);
++    }
++
++    /// <summary>Stores a confirmation. Replacing an existing one starts a new revision (new idempotency key, no send attempt yet).</summary>
++    public CompassWriteRecord SaveConfirmation(CompassCallConfirmation confirmation)
++    {
++        lock (sync)
++        {
++            var all = Load();
++            var key = confirmation.Event.DurableKey;
++            var record = all.TryGetValue(key, out var existing)
++                ? existing with { Confirmation = confirmation, Revision = existing.Revision + 1, FirstSendAttemptUtc = null, RejectReason = null }
++                : new CompassWriteRecord(key, confirmation, 1, null, null);
++            all[key] = record;
++            Save(all);
++            return record;
++        }
++    }
++
++    public void Update(CompassWriteRecord record)
++    {
++        lock (sync)
++        {
++            var all = Load();
++            all[record.DurableKey] = record;
++            Save(all);
++        }
++    }
++
++    /// <summary>Drops a confirmation that was never sent.</summary>
++    public void RemoveUnsent(string durableKey)
++    {
++        lock (sync)
++        {
++            var all = Load();
++            if (all.TryGetValue(durableKey, out var record) && record.RemoteEntryId is null && record.FirstSendAttemptUtc is null)
++            {
++                all.Remove(durableKey);
++                Save(all);
++            }
++        }
++    }
++
++    /// <summary>
++    /// Retention (F15): records not in <paramref name="keep"/> whose call started and was confirmed before <paramref name="cutoffUtc"/>
++    /// are removed when never written, or kept as a tombstone (no number, name, note or text) when written, so a call is never logged twice.
++    /// </summary>
++    public int PurgeBefore(DateTimeOffset cutoffUtc, IReadOnlySet<string> keep)
++    {
++        lock (sync)
++        {
++            var all = Load();
++            var changed = 0;
++            foreach (var record in all.Values.ToList())
++            {
++                var c = record.Confirmation;
++                if (keep.Contains(record.DurableKey) || c.Event.StartUtc >= cutoffUtc || c.ConfirmedUtc >= cutoffUtc)
++                    continue;
++                if (record.RemoteEntryId is null)
++                    all.Remove(record.DurableKey);
++                else if (c.Event.Number.Length > 0 || c.Client.Name.Length > 0 || c.Note.Length > 0 || c.Text.Length > 0 || c.NextStep is not null)
++                    all[record.DurableKey] = record with
++                    {
++                        RejectReason = null,
++                        Confirmation = c with { Event = c.Event with { Number = string.Empty }, Client = c.Client with { Name = string.Empty, Detail = null }, Note = string.Empty, Text = string.Empty, NextStep = null }
++                    };
++                else
++                    continue;
++                changed++;
++            }
++            if (changed > 0)
++                Save(all);
++            return changed;
++        }
++    }
++
++    private Dictionary<string, CompassWriteRecord> Load()
++    {
++        if (records is not null)
++            return records;
++        var loaded = new Dictionary<string, CompassWriteRecord>(StringComparer.Ordinal);
++        if (File.Exists(filePath))
++        {
++            List<CompassWriteRecord> list;
++            try
++            {
++                list = JsonSerializer.Deserialize<List<CompassWriteRecord>>(File.ReadAllText(filePath), JsonOptions) ?? [];
++            }
++            catch (Exception ex) when (ex is JsonException or NotSupportedException or IOException or UnauthorizedAccessException)
++            {
++                throw new CallWriteStoreException(ex);
++            }
++            foreach (var record in list)
++                loaded[record.DurableKey] = record;
++        }
++        return records = loaded;
++    }
++
++    private void Save(Dictionary<string, CompassWriteRecord> all)
++    {
++        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
++        var temp = filePath + ".tmp";
++        File.WriteAllText(temp, JsonSerializer.Serialize(all.Values.ToList(), JsonOptions));
++        File.Move(temp, filePath, overwrite: true);
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/Compass/HttpClientCompassHttp.cs b/src/Sefirah/Services/Integrations/Compass/HttpClientCompassHttp.cs
+new file mode 100644
+index 0000000..bd4a954
+--- /dev/null
++++ b/src/Sefirah/Services/Integrations/Compass/HttpClientCompassHttp.cs
+@@ -0,0 +1,43 @@
++using System.Net.Http;
++using System.Net.Http.Headers;
++using System.Text;
++
++namespace Sefirah.Services.Integrations.Compass;
++
++/// <summary>Production <see cref="ICompassHttp"/> for compass.basetools.cz. No automatic retries; tokens and bodies are never logged.</summary>
++public sealed class HttpClientCompassHttp : ICompassHttp
++{
++    private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromSeconds(30) };
++
++    public async Task<CompassHttpResponse> SendAsync(CompassHttpRequest request, CancellationToken cancellationToken)
++    {
++        using var message = new HttpRequestMessage(new HttpMethod(request.Method), request.Url);
++        if (request.BearerToken is not null)
++            message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", request.BearerToken);
++        if (request.Headers is not null)
++            foreach (var (name, value) in request.Headers)
++                message.Headers.TryAddWithoutValidation(name, value);
++        if (request.Form is not null)
++            message.Content = new FormUrlEncodedContent(request.Form);
++        else if (request.JsonBody is not null)
++            message.Content = new StringContent(request.JsonBody, Encoding.UTF8, "application/json");
++
++        try
++        {
++            using var response = await Client.SendAsync(message, cancellationToken).ConfigureAwait(false);
++            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
++            var retryAfter = response.Headers.RetryAfter switch
++            {
++                { Delta: { } delta } => delta,
++                { Date: { } date } => date - DateTimeOffset.UtcNow,
++                _ => (TimeSpan?)null
++            };
++            var sessionId = response.Headers.TryGetValues("Mcp-Session-Id", out var values) ? values.FirstOrDefault() : null;
++            return new CompassHttpResponse((int)response.StatusCode, body, response.Content.Headers.ContentType?.MediaType, retryAfter, sessionId);
++        }
++        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
++        {
++            throw new TimeoutException("Compass request timed out.");
++        }
++    }
++}
+diff --git a/src/Sefirah/Services/Integrations/DialContextAdapter.cs b/src/Sefirah/Services/Integrations/DialContextAdapter.cs
+index a1f6b30..29169df 100644
+--- a/src/Sefirah/Services/Integrations/DialContextAdapter.cs
++++ b/src/Sefirah/Services/Integrations/DialContextAdapter.cs
+@@ -74,6 +74,24 @@ public static class DialContextAdapter
+         return records.Count == 1 ? records[0] : null;
+     }
+ 
++    /// <summary>
++    /// The Compass client named by the stored dial contexts of a number (<c>sefirah:dial</c> from a Compass client page), when exactly
++    /// one distinct client is named; otherwise null. A plain <c>tel:</c> call stores no context, so the user searches and picks instead.
++    /// Unverified: the link is unauthenticated, and it is not known whether the id in the Compass client URL is the HubSpot company id
++    /// <c>log_client_contact</c> expects. The draft therefore only offers it as a choice marked "z odkazu (neověřeno)", never preselected.
++    /// </summary>
++    public static Compass.CompassClient? CompassClientFor(IReadOnlyList<DialContext> contexts)
++    {
++        var found = contexts
++            .Where(c => c.Source == DialSource.Compass && c.Crm is { ObjectType: "client" })
++            .GroupBy(c => c.Crm!.ObjectId)
++            .ToList();
++        if (found.Count != 1)
++            return null;
++        var name = found[0].Select(c => c.DisplayName?.Trim()).FirstOrDefault(n => !string.IsNullOrEmpty(n));
++        return new Compass.CompassClient(found[0].Key, name ?? "Klient " + found[0].Key, "z odkazu (neověřeno)");
++    }
++
+     /// <summary>
+     /// Post-call draft with the verified link record as the preselected dial context (shown as "z odkazu"); the same record found
+     /// by phone is not listed twice. Without a verified record the draft is built from the phone matches only.
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsModels.cs b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsModels.cs
+index 4de4ea5..1094f50 100644
+--- a/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsModels.cs
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/GoogleContactsModels.cs
+@@ -78,8 +78,8 @@ public enum LedgerState { Pending, Created }
+ /// </summary>
+ public sealed partial record ContactLedgerEntry(string Key, string DraftId, LedgerState State, string? ResourceName, DateTimeOffset UpdatedUtc, string? NumberKey = null);
+ 
+-/// <summary>Result of the loopback redirect of the OAuth installed-app flow.</summary>
+-public sealed record AuthorizationCallback(string? Code, string? State, string? Error);
++/// <summary>Result of the loopback redirect of the OAuth installed-app flow. <paramref name="Iss"/>: RFC 9207 issuer, when the server sends it.</summary>
++public sealed record AuthorizationCallback(string? Code, string? State, string? Error, string? Iss = null);
+ 
+ public sealed record GoogleHttpRequest(
+     string Method,
+diff --git a/src/Sefirah/Services/Integrations/GoogleContacts/LoopbackAuthorizationReceiver.cs b/src/Sefirah/Services/Integrations/GoogleContacts/LoopbackAuthorizationReceiver.cs
+index 86f9bac..d6f48fa 100644
+--- a/src/Sefirah/Services/Integrations/GoogleContacts/LoopbackAuthorizationReceiver.cs
++++ b/src/Sefirah/Services/Integrations/GoogleContacts/LoopbackAuthorizationReceiver.cs
+@@ -45,8 +45,8 @@ public sealed class LoopbackAuthorizationReceiver : IAuthorizationCodeReceiver
+                     await WriteAsync(stream, "404 Not Found", "", cancellationToken);
+                     continue;
+                 }
+-                await WriteAsync(stream, "200 OK", "<!doctype html><meta charset=\"utf-8\"><p>Přihlášení ke Google dokončeno. Toto okno můžete zavřít a vrátit se do Sefirah.</p>", cancellationToken);
+-                return new AuthorizationCallback(query.GetValueOrDefault("code"), query.GetValueOrDefault("state"), query.GetValueOrDefault("error"));
++                await WriteAsync(stream, "200 OK", "<!doctype html><meta charset=\"utf-8\"><p>Přihlášení dokončeno. Toto okno můžete zavřít a vrátit se do Sefirah.</p>", cancellationToken);
++                return new AuthorizationCallback(query.GetValueOrDefault("code"), query.GetValueOrDefault("state"), query.GetValueOrDefault("error"), query.GetValueOrDefault("iss"));
+             }
+         }
+         finally
+diff --git a/src/Sefirah/Services/Settings/GeneralSettingsService.Compass.cs b/src/Sefirah/Services/Settings/GeneralSettingsService.Compass.cs
+new file mode 100644
+index 0000000..6cd4e8d
+--- /dev/null
++++ b/src/Sefirah/Services/Settings/GeneralSettingsService.Compass.cs
+@@ -0,0 +1,14 @@
++using Sefirah.Services.Integrations.Compass;
++
++namespace Sefirah.Services.Settings;
++
++// Separate partial file to keep merges with other settings changes simple.
++internal sealed partial class GeneralSettingsService : ICompassSettings
++{
++    /// <summary>Off by default; nothing is searched in or written to Compass until the user enables it and signs in.</summary>
++    public bool CompassWriteBackEnabled
++    {
++        get => Get(false);
++        set => Set(value);
++    }
++}
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.cs b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+index 9c74ef6..17bd05d 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+@@ -185,6 +185,14 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+                 {
+                     Logger.Warn("Call write confirmations retention purge failed", ex);
+                 }
++                try
++                {
++                    await Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassCallService>().PurgeAsync(retentionDays);
++                }
++                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CallWriteStoreException)
++                {
++                    Logger.Warn("Compass write retention purge failed", ex);
++                }
+             }
+ 
+             if (!settings.ExportCallLog)
+diff --git a/src/Sefirah/ViewModels/Settings/GeneralViewModel.Compass.cs b/src/Sefirah/ViewModels/Settings/GeneralViewModel.Compass.cs
+new file mode 100644
+index 0000000..c5fb96f
+--- /dev/null
++++ b/src/Sefirah/ViewModels/Settings/GeneralViewModel.Compass.cs
+@@ -0,0 +1,67 @@
++using Sefirah.Services.Integrations.Compass;
++using Sefirah.Services.Integrations.GoogleContacts;
++
++namespace Sefirah.ViewModels.Settings;
++
++// Compass write-back settings. Separate partial file so other settings changes merge cleanly.
++public sealed partial class GeneralViewModel
++{
++    private ICompassSettings CompassSettings => Ioc.Default.GetRequiredService<ICompassSettings>();
++    private CompassOAuthClient CompassAuth => Ioc.Default.GetRequiredService<CompassOAuthClient>();
++    private CompassCallSink CompassSink => Ioc.Default.GetRequiredService<CompassCallSink>();
++
++    public bool CompassWriteBackEnabled
++    {
++        get => CompassSettings.CompassWriteBackEnabled;
++        set
++        {
++            if (value == CompassSettings.CompassWriteBackEnabled) return;
++            CompassSettings.CompassWriteBackEnabled = value;
++            OnPropertyChanged();
++            OnPropertyChanged(nameof(CompassStatus));
++            ConnectCompassCommand.NotifyCanExecuteChanged();
++        }
++    }
++
++    [ObservableProperty]
++    public partial string CompassMessage { get; set; } = string.Empty;
++
++    public string CompassStatus =>
++        !CompassAuth.IsAvailable ? "Na této platformě chybí bezpečné úložiště přihlášení, funkce není dostupná."
++        : CompassSink.State switch
++        {
++            CompassConnectionState.Disabled => CompassAuth.IsConnected ? "Účet připojen, zápis je vypnutý." : "Vypnuto. Po hovoru zůstává Kopírovat pro Compass.",
++            CompassConnectionState.NotConnected => "Zapnuto, ale účet není připojen. Klikněte na Připojit.",
++            CompassConnectionState.NeedsReconnect => "Compass odmítl přihlášení. Připojte účet znovu; neodeslané zápisy čekají.",
++            _ => "Připojeno. Zápis hovoru do Compassu proběhne až po vašem potvrzení návrhu.",
++        };
++
++    // Připojit registers a client at Compass and opens the browser sign-in, so it is offered only while write-back is on.
++    private bool CanConnectCompass() => CompassSettings.CompassWriteBackEnabled;
++
++    [RelayCommand(CanExecute = nameof(CanConnectCompass))]
++    private async Task ConnectCompassAsync()
++    {
++        CompassMessage = "Dokončete přihlášení v prohlížeči…";
++        var result = await CompassAuth.ConnectAsync(CancellationToken.None);
++        if (result.Status == ConnectStatus.Connected)
++            CompassSink.ResetConnectionState();
++        CompassMessage = result.Status switch
++        {
++            ConnectStatus.Connected => "Připojeno.",
++            ConnectStatus.NotConfigured => "Chybí bezpečné úložiště přihlášení.",
++            ConnectStatus.Cancelled => "Přihlášení zrušeno.",
++            // Compass's help says only Claude apps may connect; a refusal here is the expected form of that (see docs).
++            _ => $"Přihlášení se nezdařilo ({result.Code}). Compass možná nepovoluje jiné aplikace než Claude; použijte Kopírovat pro Compass.",
++        };
++        OnPropertyChanged(nameof(CompassStatus));
++    }
++
++    [RelayCommand]
++    private async Task DisconnectCompassAsync()
++    {
++        await CompassAuth.DisconnectAsync(CancellationToken.None);
++        CompassMessage = "Odpojeno, uložené přihlášení bylo smazáno a Compass požádán o jeho zneplatnění.";
++        OnPropertyChanged(nameof(CompassStatus));
++    }
++}
+diff --git a/src/Sefirah/Views/CallsPage.xaml.cs b/src/Sefirah/Views/CallsPage.xaml.cs
+index f6e9c07..c4f69f0 100644
+--- a/src/Sefirah/Views/CallsPage.xaml.cs
++++ b/src/Sefirah/Views/CallsPage.xaml.cs
+@@ -380,6 +380,8 @@ public sealed partial class CallsPage : Page
+         {
+             var dialog = await Sefirah.Dialogs.CallWriteDialog.CreateAsync(device.Id, callLog);
+             await dialog.ShowAsync();
++            if (dialog.OpenCompassRequested)
++                await Sefirah.Dialogs.CompassCallDialog.Create(device.Id, callLog).ShowAsync();
+         }
+         catch (Exception ex)
+         {
+diff --git a/src/Sefirah/Views/Settings/GeneralPage.xaml b/src/Sefirah/Views/Settings/GeneralPage.xaml
+index de5835c..bb47557 100644
+--- a/src/Sefirah/Views/Settings/GeneralPage.xaml
++++ b/src/Sefirah/Views/Settings/GeneralPage.xaml
+@@ -114,6 +114,23 @@
+                     </StackPanel>
+                 </wuc:SettingsCard>
+ 
++                <!--  Compass write-back (MCP log_client_contact): off by default; every write needs confirmation at the call  -->
++                <wuc:SettingsCard Description="{x:Bind ViewModel.CompassStatus, Mode=OneWay}" Header="Compass – zápis výsledku hovoru (přímo)">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE8F1;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <ToggleSwitch IsOn="{x:Bind ViewModel.CompassWriteBackEnabled, Mode=TwoWay}" />
++                </wuc:SettingsCard>
++                <wuc:SettingsCard Description="{x:Bind ViewModel.CompassMessage, Mode=OneWay}" Header="Compass účet (OAuth, neověřeno)">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE72E;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <StackPanel Orientation="Horizontal" Spacing="8">
++                        <Button Command="{x:Bind ViewModel.ConnectCompassCommand}" Content="Připojit" />
++                        <Button Command="{x:Bind ViewModel.DisconnectCompassCommand}" Content="Odpojit" />
++                    </StackPanel>
++                </wuc:SettingsCard>
++
+                 <!--  Call history export retention -->
+                 <wuc:SettingsCard Description="Applied at the next call history update. Older calls are left out of each new export; export files are deleted when the export is off or not rewritten within the limit; finished or rejected outbox entries are removed (writes with an uncertain result are kept until checked). The app's call history is not touched." Header="Call history export retention">
+                     <wuc:SettingsCard.HeaderIcon>

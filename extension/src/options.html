@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <title>Sefirah – nastavení rozšíření</title>
+  <style>
+    body { font: 14px/1.4 sans-serif; margin: 16px; max-width: 560px; color: #222; background: #fff; }
+    label { display: flex; gap: 8px; align-items: flex-start; font-weight: 600; }
+    p { margin: 6px 0 0 24px; color: #444; }
+    #status { margin-top: 12px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <label><input type="checkbox" id="pageContext"> Kontext z Lusha / Apollo (F14, neověřené)</label>
+  <p>Vypnuto ve výchozím stavu. Po zapnutí si Chrome vyžádá přístup jen k <code>app.apollo.io</code> a <code>dashboard.lusha.com</code>.
+    Rozšíření pak u čísel, která jsou na otevřené stránce už odkrytá, nabídne „Volat přes Sefirah“ a přečte jen viditelné jméno,
+    pozici a firmu. Nic neodkrývá, neklikne na placená tlačítka a nevolá API Lusha ani Apollo. Údaje jsou neověřené.</p>
+  <p>Panel rozšíření Lusha na LinkedInu podporován není (jeho obsah jiné rozšíření nepřečte).</p>
+  <div id="status"></div>
+  <script src="dialrequest.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

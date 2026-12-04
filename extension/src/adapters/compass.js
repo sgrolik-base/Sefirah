@@ -1,5 +1,8 @@
 // Compass adapter. The client page path (/clients/{id}) is an ASSUMPTION, not verified against the live Compass DOM/routes.
 // Without a recognised client page the call still works with the number only.
+// NOT loaded by manifest.json: on Compass calls go through tel: links (third-party linkifier + Sefirah tel: handler), and a
+// second button next to the same number would duplicate them. Kept for sefirah:dial validation tests and a possible re-enable
+// (docs/integrations/compass-direct.md).
 (function (root) {
   'use strict';
 

@@ -13,6 +13,8 @@ public sealed record ContactContext(string RequestId, string Number, DialSource 
         DialSource.HubSpot => "HubSpot",
         DialSource.Compass => "Compass",
         DialSource.Tel => "Odkaz tel:",
+        DialSource.Apollo => "Apollo (stránka)",
+        DialSource.Lusha => "Lusha (stránka)",
         _ => "Jiný zdroj"
     };
     public override string ToString() => Label;

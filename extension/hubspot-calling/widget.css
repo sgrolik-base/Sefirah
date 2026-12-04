@@ -1,0 +1,8 @@
+:root { color-scheme: light dark; font: 14px/1.4 system-ui, sans-serif; }
+body { margin: 0; padding: 12px; }
+h1 { font-size: 16px; margin: 0 0 8px; }
+#number { font-size: 18px; font-weight: 600; margin: 8px 0; }
+#dial { display: inline-block; padding: 8px 14px; border: 1px solid currentColor; border-radius: 6px; text-decoration: none; font-weight: 600; }
+[hidden] { display: none !important; }
+.toggle { display: block; margin-top: 16px; }
+.note { font-size: 12px; opacity: 0.8; }

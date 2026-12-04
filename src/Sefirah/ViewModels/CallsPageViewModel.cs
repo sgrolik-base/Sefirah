@@ -185,6 +185,14 @@ public sealed partial class CallsPageViewModel : BaseViewModel
                 {
                     Logger.Warn("Call write confirmations retention purge failed", ex);
                 }
+                try
+                {
+                    await Ioc.Default.GetRequiredService<Sefirah.Services.Integrations.Compass.CompassCallService>().PurgeAsync(retentionDays);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CallWriteStoreException)
+                {
+                    Logger.Warn("Compass write retention purge failed", ex);
+                }
             }
 
             if (!settings.ExportCallLog)

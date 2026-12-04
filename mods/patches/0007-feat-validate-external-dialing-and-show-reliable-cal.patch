@@ -1,0 +1,803 @@
+From 1a109debbeef7c782c068ec8bb04fd1bb57d9916 Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 01:18:48 +0100
+Subject: [PATCH 07/15] feat: validate external dialing and show reliable call
+ outcomes
+
+Reviewed snapshot of local branch feat/safe-external-dial through 85d4544fc33982dca0d91816c245b2bd2d6e37c5. Published via the connected GitHub app because the CLI credential is expired. Tree matches the verified local commit exactly.
+
+Validation: 71 behavioral checks pass; Windows and desktop Release builds pass. Actual Windows activation, GUI, Bluetooth and audio remain unverified.
+---
+ src/Sefirah/App.xaml.cs                       |  36 +++--
+ .../Data/Contracts/IPhoneLineService.cs       |   4 +-
+ src/Sefirah/Data/Models/DialResult.cs         |   7 +
+ .../Desktop/Services/PhoneLineService.cs      |   6 +-
+ .../Windows/Calling/PhoneLineService.cs       |  62 ++++-----
+ src/Sefirah/Services/DialSubmission.cs        |  31 +++++
+ .../Services/ExternalDialCoordinator.cs       | 126 ++++++++++++++++++
+ .../Services/PendingExternalActivation.cs     |  18 +++
+ src/Sefirah/Utils/ExternalLinkParser.cs       |  97 ++++++++------
+ src/Sefirah/ViewModels/CallsPageViewModel.cs  | 123 ++++++++++++-----
+ src/Sefirah/Views/CallsPage.xaml              |   7 +-
+ src/Sefirah/Views/CallsPage.xaml.cs           |   2 +
+ 12 files changed, 398 insertions(+), 121 deletions(-)
+ create mode 100644 src/Sefirah/Data/Models/DialResult.cs
+ create mode 100644 src/Sefirah/Services/DialSubmission.cs
+ create mode 100644 src/Sefirah/Services/ExternalDialCoordinator.cs
+ create mode 100644 src/Sefirah/Services/PendingExternalActivation.cs
+
+diff --git a/src/Sefirah/App.xaml.cs b/src/Sefirah/App.xaml.cs
+index 3f0f219..81f88b1 100644
+--- a/src/Sefirah/App.xaml.cs
++++ b/src/Sefirah/App.xaml.cs
+@@ -2,6 +2,7 @@ using CommunityToolkit.WinUI;
+ using Microsoft.UI.Xaml.Media.Animation;
+ using Microsoft.Windows.AppLifecycle;
+ using Sefirah.Helpers;
++using Sefirah.Services;
+ using Sefirah.Utils;
+ using Sefirah.ViewModels;
+ using Sefirah.Views;
+@@ -187,11 +188,24 @@ public partial class App : Application
+         var link = ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString);
+         if (link is not null)
+         {
+-            PendingExternalLink = link;
++            PendingExternalLink.Replace(link, false);
+             TryApplyPendingExternalLink();
+             return;
+         }
+ 
++        if (protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase))
++        {
++            PendingExternalLink.Replace(null, true);
++            TryApplyPendingExternalLink();
++            return;
++        }
++        if (protocolArgs.Uri.Scheme.Equals("sms", StringComparison.OrdinalIgnoreCase) || protocolArgs.Uri.Scheme.Equals("smsto", StringComparison.OrdinalIgnoreCase))
++        {
++            PendingExternalLink.Replace(null, true);
++            TryApplyPendingExternalLink();
++            return;
++        }
++        if (!ExternalLinkParser.IsMirroringUri(protocolArgs.Uri)) return;
+         var package = protocolArgs.Uri.Host;
+         if (string.IsNullOrEmpty(package)) return;
+         var screenMirror = Ioc.Default.GetRequiredService<IScreenMirrorService>();
+@@ -205,7 +219,7 @@ public partial class App : Application
+             switch (activatedEventArgs.Data)
+             {
+                 case ProtocolActivatedEventArgs protocolArgs:
+-                    if (ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString) is not null)
++                    if (ExternalLinkParser.Parse(protocolArgs.Uri.OriginalString) is not null || protocolArgs.Uri.Scheme.Equals("tel", StringComparison.OrdinalIgnoreCase))
+                         ShowMainWindow();
+                     HandleProtocolActivationArgs(protocolArgs);
+                     break;
+@@ -231,17 +245,21 @@ public partial class App : Application
+ #endif
+ 
+     /// <summary>tel:/sms: link waiting until the main page exists. Kept in memory only.</summary>
+-    private static ExternalLink? PendingExternalLink;
++    private static readonly PendingExternalActivation PendingExternalLink = new();
+ 
+     /// <summary>Prefills the dialer or a new SMS draft from a pending link. Never calls or sends.</summary>
+     public static void TryApplyPendingExternalLink()
+     {
+-        if (PendingExternalLink is not { } link)
+-            return;
+-        if (MainWindow?.Content is not Frame { Content: MainPage mainPage })
++        if (MainWindow?.Content is not Frame { Content: MainPage mainPage }) return;
++        var activation = PendingExternalLink.Take();
++        if (activation is null) return;
++        if (activation.IsRejection)
++        {
++            Ioc.Default.GetRequiredService<CallsPageViewModel>().ShowInvalidExternalDial(activation);
++            mainPage.NavigateToPage("Calls");
+             return;
+-
+-        PendingExternalLink = null;
++        }
++        var link = activation.Link!;
+         if (link.IsSms)
+         {
+             Ioc.Default.GetRequiredService<MessagesViewModel>().PrepareExternalDraft(link.Numbers, link.Body);
+@@ -250,7 +268,7 @@ public partial class App : Application
+         else
+         {
+             var dialImmediately = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService.AutoDialTelLinks;
+-            Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(link.Numbers[0], dialImmediately);
++            Ioc.Default.GetRequiredService<CallsPageViewModel>().PrepareExternalDial(activation.Id, link.Numbers[0], dialImmediately);
+             mainPage.NavigateToPage("Calls");
+         }
+     }
+diff --git a/src/Sefirah/Data/Contracts/IPhoneLineService.cs b/src/Sefirah/Data/Contracts/IPhoneLineService.cs
+index 4c0bf23..a7f9311 100644
+--- a/src/Sefirah/Data/Contracts/IPhoneLineService.cs
++++ b/src/Sefirah/Data/Contracts/IPhoneLineService.cs
+@@ -1,3 +1,5 @@
++using Sefirah.Data.Models;
++
+ namespace Sefirah.Data.Contracts;
+ 
+ public interface IPhoneLineService
+@@ -12,5 +14,5 @@ public interface IPhoneLineService
+ 
+     Task RefreshStateAsync(CancellationToken cancellationToken = default);
+ 
+-    Task DialAsync(string phoneNumber, CancellationToken cancellationToken = default);
++    Task<DialResult> DialAsync(string phoneNumber, CancellationToken cancellationToken = default, string? expectedDeviceId = null, string? expectedTransportId = null);
+ }
+diff --git a/src/Sefirah/Data/Models/DialResult.cs b/src/Sefirah/Data/Models/DialResult.cs
+new file mode 100644
+index 0000000..c8ee3cd
+--- /dev/null
++++ b/src/Sefirah/Data/Models/DialResult.cs
+@@ -0,0 +1,7 @@
++namespace Sefirah.Data.Models;
++
++public enum DialOutcome { Submitted, NoDevice, NoTransport, NoLine, Unsupported, Cancelled, ApiError }
++public sealed record DialResult(DialOutcome Outcome, string Message, string? Code = null)
++{
++    public bool WasSubmitted => Outcome == DialOutcome.Submitted;
++}
+diff --git a/src/Sefirah/Platforms/Desktop/Services/PhoneLineService.cs b/src/Sefirah/Platforms/Desktop/Services/PhoneLineService.cs
+index 2015a49..6f8b59a 100644
+--- a/src/Sefirah/Platforms/Desktop/Services/PhoneLineService.cs
++++ b/src/Sefirah/Platforms/Desktop/Services/PhoneLineService.cs
+@@ -1,3 +1,5 @@
++using Sefirah.Data.Models;
++
+ namespace Sefirah.Platforms.Desktop.Services;
+ 
+ public sealed class PhoneLineService : IPhoneLineService
+@@ -12,6 +14,6 @@ public sealed class PhoneLineService : IPhoneLineService
+ 
+     public Task RefreshStateAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+ 
+-    public Task DialAsync(string phoneNumber, CancellationToken cancellationToken = default) =>
+-        Task.CompletedTask;
++    public Task<DialResult> DialAsync(string phoneNumber, CancellationToken cancellationToken = default, string? expectedDeviceId = null, string? expectedTransportId = null) =>
++        Task.FromResult(cancellationToken.IsCancellationRequested ? new DialResult(DialOutcome.Cancelled, "Dial cancelled.") : new DialResult(DialOutcome.Unsupported, "Calling is not supported on this platform."));
+ }
+diff --git a/src/Sefirah/Platforms/Windows/Calling/PhoneLineService.cs b/src/Sefirah/Platforms/Windows/Calling/PhoneLineService.cs
+index 11a1438..b80821a 100644
+--- a/src/Sefirah/Platforms/Windows/Calling/PhoneLineService.cs
++++ b/src/Sefirah/Platforms/Windows/Calling/PhoneLineService.cs
+@@ -1,3 +1,4 @@
++using Sefirah.Services;
+ using System.Collections.Concurrent;
+ using Sefirah.Data.AppDatabase.Repository;
+ using Sefirah.Data.Models;
+@@ -185,45 +186,36 @@ public sealed class PhoneLineService(
+         }
+     }
+ 
+-    public async Task DialAsync(string phoneNumber, CancellationToken cancellationToken = default)
++    public async Task<DialResult> DialAsync(string phoneNumber, CancellationToken cancellationToken = default, string? expectedDeviceId = null, string? expectedTransportId = null)
+     {
+-        if (string.IsNullOrEmpty(ActiveTransportId) || ActiveDevice is null)
+-            return;
+-
+-        var line = FindLineByTransport(ActiveTransportId);
+-        if (line is null)
+-        {
+-            logger.Debug($"No dialable line for transport {ActiveTransportId}");
+-            return;
+-        }
+-
+-        try
+-        {
+-            if (!supportsCallControl)
++        var device = ActiveDevice;
++        var transport = device?.CallsTransportDeviceId;
++        if (expectedDeviceId is not null && expectedDeviceId != device?.Id)
++            return new(DialOutcome.Cancelled, "The active phone changed.");
++        if (expectedTransportId is not null && !string.Equals(expectedTransportId, transport, StringComparison.OrdinalIgnoreCase))
++            return new(DialOutcome.Cancelled, "The phone transport changed.");
++        var line = string.IsNullOrEmpty(transport) ? null : FindLineByTransport(transport);
++        global::Windows.ApplicationModel.Calls.PhoneCall? phoneCall = null;
++        return await DialSubmission.ExecuteAsync(device is not null, !string.IsNullOrEmpty(transport), line is not null,
++            async () =>
+             {
+-                // contract v5
+-                line.Dial(phoneNumber, phoneNumber);
+-                return;
+-            }
+-
+-            var result = await line.DialWithResultAsync(phoneNumber, phoneNumber);
+-            var phoneCall = result.DialedCall;
+-
+-            if (phoneCall is null)
++                cancellationToken.ThrowIfCancellationRequested();
++                if (ActiveDevice?.Id != device?.Id || ActiveTransportId != transport)
++                    throw new OperationCanceledException();
++                if (!supportsCallControl) { line!.Dial(phoneNumber, phoneNumber); return true; }
++                var result = await line!.DialWithResultAsync(phoneNumber, phoneNumber);
++                phoneCall = result?.DialedCall;
++                return phoneCall is not null;
++            },
++            async () =>
+             {
+-                logger.Warn($"DialWithResultAsync succeeded but returned null call for {phoneNumber}");
+-                return;
+-            }
+-
+-            await phoneCall.ChangeAudioDeviceAsync(PhoneCallAudioDevice.LocalDevice);
+-            CallStateChanged?.Invoke(this, new PhoneCall(phoneCall, ActiveTransportId));
+-        }
+-        catch (Exception ex)
+-        {
+-            logger.Error("DialAsync failed", ex);
+-        }
++                if (phoneCall is null) return true;
++                PhoneCallOperationStatus audioStatus;
++                try { audioStatus = await phoneCall.ChangeAudioDeviceAsync(PhoneCallAudioDevice.LocalDevice); }
++                finally { CallStateChanged?.Invoke(this, new PhoneCall(phoneCall, transport!)); }
++                return audioStatus == PhoneCallOperationStatus.Succeeded;
++            }, cancellationToken);
+     }
+-
+     private async void OnActiveDeviceChanged(object? sender, PairedDevice? device)
+     {
+         refreshCts?.Cancel();
+diff --git a/src/Sefirah/Services/DialSubmission.cs b/src/Sefirah/Services/DialSubmission.cs
+new file mode 100644
+index 0000000..8ac2871
+--- /dev/null
++++ b/src/Sefirah/Services/DialSubmission.cs
+@@ -0,0 +1,31 @@
++using Sefirah.Data.Models;
++namespace Sefirah.Services;
++
++/// <summary>Maps transport boundary outcomes without retrying a submitted call.</summary>
++public static class DialSubmission
++{
++    public static async Task<DialResult> ExecuteAsync(bool hasDevice, bool hasTransport, bool hasLine, Func<Task<bool>> submit, Func<Task<bool>>? after, CancellationToken token)
++    {
++        try
++        {
++            token.ThrowIfCancellationRequested();
++            if (!hasDevice) return new(DialOutcome.NoDevice, "No active phone.");
++            if (!hasTransport) return new(DialOutcome.NoTransport, "Phone transport is unavailable.");
++            if (!hasLine) return new(DialOutcome.NoLine, "No dialable phone line.");
++            token.ThrowIfCancellationRequested();
++            if (!await submit()) return new(DialOutcome.ApiError, "Phone API returned no call.", "NULL_CALL");
++        }
++        catch (OperationCanceledException) { return new(DialOutcome.Cancelled, "Dial cancelled."); }
++        catch (Exception ex) { return new(DialOutcome.ApiError, "Phone API failed.", ex.HResult.ToString("X8")); }
++        try
++        {
++            if (after is not null && !await after())
++                return new(DialOutcome.Submitted, "Call submitted; audio routing failed.", "AUDIO_ROUTING_FAILED");
++            return new(DialOutcome.Submitted, "Call submitted to phone.");
++        }
++        catch (Exception ex)
++        {
++            return new(DialOutcome.Submitted, "Call submitted; audio routing or call tracking failed.", ex.HResult.ToString("X8"));
++        }
++    }
++}
+diff --git a/src/Sefirah/Services/ExternalDialCoordinator.cs b/src/Sefirah/Services/ExternalDialCoordinator.cs
+new file mode 100644
+index 0000000..c81fd89
+--- /dev/null
++++ b/src/Sefirah/Services/ExternalDialCoordinator.cs
+@@ -0,0 +1,126 @@
++using Sefirah.Data.Models;
++
++namespace Sefirah.Services;
++
++public enum ExternalDialStatus { None, AwaitingDevice, Cancelled, Expired, Submitting, Submitted, Failed, Prefilled, Rejected }
++
++public sealed class ExternalDialCoordinator(TimeProvider clock, Func<string, string?, string?, CancellationToken, Task<DialResult>> dial)
++{
++    private readonly object gate = new();
++    private readonly HashSet<string> seen = [];
++    private string? number;
++    private string? device;
++    private string? transport;
++    private long started;
++    private bool switchedDuringSubmission;
++    public bool RejectedDuringSubmission { get; private set; }
++    public DialResult? Result { get; private set; }
++    public bool IsBusy => Status is ExternalDialStatus.AwaitingDevice or ExternalDialStatus.Submitting;
++    private CancellationTokenSource? pending;
++    public ExternalDialStatus Status { get; private set; }
++    public event Action? Changed;
++
++    public bool Request(string id, string number, string? device, string? transport, bool autoDial, bool ready)
++    {
++        lock (gate)
++        {
++            if (!seen.Add(id) || IsBusy) return false;
++            this.number = number;
++            this.device = device;
++            this.transport = transport;
++            Result = null;
++            switchedDuringSubmission = false;
++            RejectedDuringSubmission = false;
++            if (!autoDial) { SetStatus(ExternalDialStatus.Prefilled); return true; }
++            started = clock.GetTimestamp();
++            pending = new CancellationTokenSource();
++            SetStatus(ExternalDialStatus.AwaitingDevice);
++            _ = ExpireAsync(pending);
++            if (ready) StartLocked(device, transport);
++            return true;
++        }
++    }
++
++    public void RejectActivation(ExternalActivation activation)
++    {
++        if (!activation.IsRejection) return;
++        lock (gate)
++        {
++            if (Status == ExternalDialStatus.Submitting)
++            {
++                RejectedDuringSubmission = true;
++                Changed?.Invoke();
++                return;
++            }
++            pending?.Cancel();
++            Result = null;
++            SetStatus(ExternalDialStatus.Rejected);
++        }
++    }
++    public void NumberEdited() => Cancel();
++    public void Cancel()
++    {
++        lock (gate)
++        {
++            if (Status != ExternalDialStatus.AwaitingDevice) return;
++            pending?.Cancel();
++            SetStatus(ExternalDialStatus.Cancelled);
++        }
++    }
++    public void DeviceChanged(string? currentDevice)
++    {
++        lock (gate)
++        {
++            if (Status == ExternalDialStatus.AwaitingDevice)
++            {
++                if (device is null) device = currentDevice;
++                else if (device != currentDevice) Cancel();
++            }
++            else if (device != currentDevice && Status == ExternalDialStatus.Submitting)
++                switchedDuringSubmission = true;
++            else if (device != currentDevice && (Status is ExternalDialStatus.Submitted or ExternalDialStatus.Failed) && Result is not null && !switchedDuringSubmission)
++            {
++                switchedDuringSubmission = true;
++                Result = Result with { Message = $"Result for previous phone: {Result.Message}" };
++                Changed?.Invoke();
++            }
++        }
++    }
++    public void DeviceReady(string? currentDevice, string? currentTransport)
++    {
++        lock (gate) StartLocked(currentDevice, currentTransport);
++    }
++    private void StartLocked(string? currentDevice, string? currentTransport)
++    {
++        if (Status != ExternalDialStatus.AwaitingDevice || currentDevice is null) return;
++        if (clock.GetElapsedTime(started) >= TimeSpan.FromSeconds(60)) { pending?.Cancel(); SetStatus(ExternalDialStatus.Expired); return; }
++        if (device is not null && device != currentDevice) { Cancel(); return; }
++        if (transport is not null && !string.Equals(transport, currentTransport, StringComparison.OrdinalIgnoreCase)) { Cancel(); return; }
++        device ??= currentDevice;
++        transport ??= currentTransport;
++        pending!.Cancel();
++        SetStatus(ExternalDialStatus.Submitting);
++        _ = SubmitAsync(number!);
++    }
++    private async Task ExpireAsync(CancellationTokenSource token)
++    {
++        try { await Task.Delay(TimeSpan.FromSeconds(60), clock, token.Token); }
++        catch (OperationCanceledException) { return; }
++        lock (gate)
++            if (ReferenceEquals(pending, token) && Status == ExternalDialStatus.AwaitingDevice) SetStatus(ExternalDialStatus.Expired);
++    }
++    private async Task SubmitAsync(string target)
++    {
++        DialResult result;
++        try { result = await dial(target, device, transport, CancellationToken.None); }
++        catch (Exception ex) { result = new(DialOutcome.ApiError, "Phone API failed.", ex.HResult.ToString("X8")); }
++        lock (gate)
++        {
++            if (switchedDuringSubmission) result = result with { Message = $"Result for previous phone: {result.Message}" };
++            if (RejectedDuringSubmission) result = result with { Message = $"New link rejected. Previous call: {result.Message}" };
++            Result = result;
++            SetStatus(result.WasSubmitted ? ExternalDialStatus.Submitted : ExternalDialStatus.Failed);
++        }
++    }
++    private void SetStatus(ExternalDialStatus status) { Status = status; Changed?.Invoke(); }
++}
+diff --git a/src/Sefirah/Services/PendingExternalActivation.cs b/src/Sefirah/Services/PendingExternalActivation.cs
+new file mode 100644
+index 0000000..1dcf160
+--- /dev/null
++++ b/src/Sefirah/Services/PendingExternalActivation.cs
+@@ -0,0 +1,18 @@
++using Sefirah.Utils;
++
++namespace Sefirah.Services;
++
++public sealed partial record ExternalActivation(string Id, ExternalLink? Link, bool IsRejection);
++
++public sealed class PendingExternalActivation
++{
++    private ExternalActivation? pending;
++    public void Replace(ExternalLink? value, bool isRejection)
++        => pending = value is null && !isRejection ? null : new(Guid.NewGuid().ToString(), value, isRejection);
++    public ExternalActivation? Take()
++    {
++        var result = pending;
++        pending = null;
++        return result;
++    }
++}
+diff --git a/src/Sefirah/Utils/ExternalLinkParser.cs b/src/Sefirah/Utils/ExternalLinkParser.cs
+index 35d340e..4afee92 100644
+--- a/src/Sefirah/Utils/ExternalLinkParser.cs
++++ b/src/Sefirah/Utils/ExternalLinkParser.cs
+@@ -1,50 +1,40 @@
+ namespace Sefirah.Utils;
+ 
+-/// <summary>A tel: or sms: link opened from Windows. It only prefills UI, never calls or sends.</summary>
++/// <summary>A tel: or sms: link opened from Windows.</summary>
+ public sealed record ExternalLink(bool IsSms, IReadOnlyList<string> Numbers, string? Body);
+ 
+ public static class ExternalLinkParser
+ {
+-    /// <summary>
+-    /// Parses "tel:+420 739 017 476" or "sms:+420739017476,+421...?body=Ahoj%20%C5%A0t%C4%9Bp%C3%A1ne".
+-    /// Returns null for other schemes or links without anything usable.
+-    /// </summary>
++    public static bool IsMirroringUri(Uri uri) => uri.Scheme.Equals("sefirah", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(uri.Host);
++
+     public static ExternalLink? Parse(string? rawUri)
+     {
+-        if (string.IsNullOrWhiteSpace(rawUri))
+-            return null;
+-
++        if (string.IsNullOrWhiteSpace(rawUri)) return null;
+         var colon = rawUri.IndexOf(':');
+-        if (colon <= 0)
+-            return null;
+-
++        if (colon <= 0) return null;
+         var scheme = rawUri[..colon].Trim();
+-        var rest = rawUri[(colon + 1)..].TrimStart('/');
++        var rest = rawUri[(colon + 1)..];
+         var isTel = scheme.Equals("tel", StringComparison.OrdinalIgnoreCase);
+-        var isSms = scheme.Equals("sms", StringComparison.OrdinalIgnoreCase)
+-            || scheme.Equals("smsto", StringComparison.OrdinalIgnoreCase);
+-        if (!isTel && !isSms)
+-            return null;
++        var isSms = scheme.Equals("sms", StringComparison.OrdinalIgnoreCase) || scheme.Equals("smsto", StringComparison.OrdinalIgnoreCase);
++        if (!isTel && !isSms) return null;
++        if (isTel)
++        {
++            if (rest.IndexOfAny(['?', '#', ';', ',']) >= 0 || !TryNumber(rest, out var number)) return null;
++            return new ExternalLink(false, [number], null);
++        }
+ 
+         var queryStart = rest.IndexOf('?');
+         var addressPart = queryStart >= 0 ? rest[..queryStart] : rest;
+         var query = queryStart >= 0 ? rest[(queryStart + 1)..] : string.Empty;
+-
+-        // Parameters after ';' (ext=, phone-context=) are not dialable digits.
+-        var paramStart = addressPart.IndexOf(';');
+-        if (paramStart >= 0)
+-            addressPart = addressPart[..paramStart];
+-
+-        var numbers = addressPart
+-            .Split(',', StringSplitOptions.RemoveEmptyEntries)
+-            .Select(a => PhoneNumberUtils.CleanDialInput(Unescape(a)))
+-            .Where(n => n.Length > 0)
+-            .Distinct()
+-            .ToList();
+-
+-        if (isTel)
+-            return numbers.Count > 0 ? new ExternalLink(false, [numbers[0]], null) : null;
+-
++        var numbers = new List<string>();
++        if (addressPart.Length > 0)
++        {
++            foreach (var address in addressPart.Split(','))
++            {
++                if (!TryNumber(address, out var number)) return null;
++                if (!numbers.Contains(number)) numbers.Add(number);
++            }
++        }
+         string? body = null;
+         foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+         {
+@@ -53,22 +43,43 @@ public static class ExternalLinkParser
+             if (key.Equals("body", StringComparison.OrdinalIgnoreCase))
+                 body = eq >= 0 ? Unescape(pair[(eq + 1)..]) : string.Empty;
+         }
++        return numbers.Count > 0 || !string.IsNullOrEmpty(body) ? new ExternalLink(true, numbers, body) : null;
++    }
++
++    private static bool TryNumber(string raw, out string number)
++    {
++        number = string.Empty;
++        if (!HasValidEscapes(raw)) return false;
++        var target = Unescape(raw);
++        if (target.Contains("(0)", StringComparison.Ordinal)) return false;
++        var digits = 0;
++        var normalized = new System.Text.StringBuilder();
++        foreach (var ch in target)
++        {
++            if (ch >= '0' && ch <= '9') { normalized.Append(ch); digits++; }
++            else if (ch == '+' && normalized.Length == 0) normalized.Append(ch);
++            else if (ch is not (' ' or '-' or '(' or ')' or '.')) return false;
++        }
++        if (digits is < 3 or > 20) return false;
++        number = normalized.ToString();
++        return true;
++    }
+ 
+-        return numbers.Count > 0 || !string.IsNullOrEmpty(body)
+-            ? new ExternalLink(true, numbers, body)
+-            : null;
++    private static bool HasValidEscapes(string value)
++    {
++        for (var i = 0; i < value.Length; i++)
++            if (value[i] == '%')
++            {
++                if (i + 2 >= value.Length || !Uri.IsHexDigit(value[i + 1]) || !Uri.IsHexDigit(value[i + 2])) return false;
++                i += 2;
++            }
++        return true;
+     }
+ 
+     // '+' stays '+' (RFC 3986), only %XX is decoded.
+     private static string Unescape(string value)
+     {
+-        try
+-        {
+-            return Uri.UnescapeDataString(value);
+-        }
+-        catch (UriFormatException)
+-        {
+-            return value;
+-        }
++        try { return Uri.UnescapeDataString(value); }
++        catch (UriFormatException) { return value; }
+     }
+ }
+diff --git a/src/Sefirah/ViewModels/CallsPageViewModel.cs b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+index 2a9c4a4..33e4a1f 100644
+--- a/src/Sefirah/ViewModels/CallsPageViewModel.cs
++++ b/src/Sefirah/ViewModels/CallsPageViewModel.cs
+@@ -1,3 +1,4 @@
++using Sefirah.Services;
+ using CommunityToolkit.WinUI;
+ using Sefirah.Data.AppDatabase.Repository;
+ using Sefirah.Data.Models;
+@@ -47,6 +48,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+ 
+     partial void OnPhoneNumberChanged(string oldValue, string newValue)
+     {
++        externalCoordinator?.NumberEdited();
+         if (string.IsNullOrEmpty(newValue) || ActiveDevice is null)
+         {
+             DialContact = null;
+@@ -83,6 +85,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         PhoneNumber = string.Empty;
+         deviceManager.ActiveDeviceChanged += OnActiveDeviceChanged;
+         phoneLineService.LineStatusChanged += OnLineStatusChanged;
++        externalCoordinator.Changed += OnExternalDialStatusChanged;
+         callLogRepository.CallLogUpdated += OnCallLogUpdated;
+         LoadCallLogs();
+         ApplyCallingLineStatus(phoneLineService.LineStatus);
+@@ -96,10 +99,10 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+ 
+     private void OnActiveDeviceChanged(object? sender, PairedDevice? activeDevice)
+     {
+-        OnPropertyChanged(nameof(ActiveDevice));
+-
++        externalCoordinator.DeviceChanged(activeDevice?.Id);
+         App.MainWindow.DispatcherQueue.EnqueueAsync(() => 
+         {
++            OnPropertyChanged(nameof(ActiveDevice));
+             LoadCallLogs();
+             ClearDialContactVisual();
+         });
+@@ -233,7 +236,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+ 
+             case CallingLineStatus.Ready:
+                 ShowDialer = true;
+-                TryRunPendingAutoDial();
++                externalCoordinator.DeviceReady(ActiveDevice?.Id, ActiveDevice?.CallsTransportDeviceId);
+                 break;
+         }
+     }
+@@ -267,29 +270,81 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+     public event EventHandler? ExternalDialPrepared;
+     private bool externalDialPending;
+ 
+-    // tel: link waiting for the Bluetooth line to become ready (cold start).
+-    private string? autoDialNumber;
+-    private DateTime autoDialDeadline;
+-    private static readonly TimeSpan AutoDialWait = TimeSpan.FromSeconds(60);
++    private bool manualDialInProgress;
++    private bool displayExternalDialStatus;
++    private ExternalDialCoordinator? externalCoordinatorField;
++    private ExternalDialCoordinator externalCoordinator => externalCoordinatorField ??= new ExternalDialCoordinator(
++        TimeProvider.System, (number, device, transport, token) => phoneLineService.DialAsync(number, token, device, transport));
++
++    [ObservableProperty]
++    public partial string DialStatus { get; set; } = string.Empty;
++
++    [ObservableProperty]
++    public partial bool CanCancelExternalDial { get; set; }
+ 
+-    public void PrepareExternalDial(string number, bool dialImmediately)
++    public void PrepareExternalDial(string requestId, string number, bool dialImmediately)
+     {
+-        ApplySearchQueryAsNumber(number);
++        if (externalCoordinator.IsBusy || manualDialInProgress)
++        {
++            DialStatus = "Another call request is already in progress.";
++            RequestShowDialer();
++            return;
++        }
++        PhoneNumber = number;
+         RequestShowDialer();
+-
+-        if (!dialImmediately)
++        if (dialImmediately && phoneLineService.LineStatus == CallingLineStatus.NotSupported)
++        {
++            displayExternalDialStatus = false;
++            CanCancelExternalDial = false;
++            DialStatus = FormatDialResult(new DialResult(DialOutcome.Unsupported, "Calling is not supported on this platform."));
+             return;
++        }
++        displayExternalDialStatus = true;
++        externalCoordinator.Request(requestId, number, ActiveDevice?.Id,
++            ActiveDevice?.CallsTransportDeviceId, dialImmediately, ShowDialer);
++    }
+ 
+-        if (ShowDialer)
++    private async void OnExternalDialStatusChanged()
++    {
++        try
+         {
+-            _ = DialAsync();
+-            return;
++            await App.MainWindow.DispatcherQueue.EnqueueAsync(() =>
++            {
++                if (!displayExternalDialStatus) return;
++                var coordinator = externalCoordinator;
++                CanCancelExternalDial = coordinator.Status == ExternalDialStatus.AwaitingDevice;
++                DialStatus = coordinator.Status switch
++                {
++                    ExternalDialStatus.AwaitingDevice => "Waiting for phone (up to 60 seconds).",
++                    ExternalDialStatus.Cancelled => "Call request cancelled.",
++                    ExternalDialStatus.Expired => "Call request expired; no call was submitted.",
++                    ExternalDialStatus.Submitting => coordinator.RejectedDuringSubmission ? "New link rejected; previous call is still being submitted." : "Submitting call to phone...",
++                    ExternalDialStatus.Prefilled => "Number ready to dial.",
++                    ExternalDialStatus.Rejected => "External link rejected: unsupported or invalid target.",
++                    ExternalDialStatus.Submitted or ExternalDialStatus.Failed => FormatDialResult(coordinator.Result),
++                    _ => string.Empty
++                };
++            });
+         }
++        catch (Exception ex) { Logger.Warn("Unable to update call status", ex); }
++    }
+ 
+-        autoDialNumber = PhoneNumber;
+-        autoDialDeadline = DateTime.UtcNow + AutoDialWait;
++    public void ShowInvalidExternalDial(ExternalActivation activation)
++    {
++        if (manualDialInProgress)
++        {
++            DialStatus = "New link rejected; previous call is still being submitted.";
++            RequestShowDialer();
++            return;
++        }
++        displayExternalDialStatus = true;
++        externalCoordinator.RejectActivation(activation);
++        RequestShowDialer();
+     }
++    private static string FormatDialResult(DialResult? result) => result is null ? "Call result unavailable." :
++        $"{result.Outcome}: {result.Message}{(result.Code is null ? "" : $" ({result.Code})")}";
+ 
++    public void CancelExternalDial() => externalCoordinator.Cancel();
+     /// <summary>Asks the page to show the dialer pane (matters in narrow layout).</summary>
+     public void RequestShowDialer()
+     {
+@@ -297,18 +352,6 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         ExternalDialPrepared?.Invoke(this, EventArgs.Empty);
+     }
+ 
+-    private void TryRunPendingAutoDial()
+-    {
+-        var number = autoDialNumber;
+-        autoDialNumber = null;
+-
+-        // Only dial the number from the link, and only if it is still recent and unchanged.
+-        if (number is null || DateTime.UtcNow > autoDialDeadline || number != PhoneNumber)
+-            return;
+-
+-        _ = DialAsync();
+-    }
+-
+     public bool ConsumeExternalDialPending()
+     {
+         var pending = externalDialPending;
+@@ -333,9 +376,29 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         var number = PhoneNumberUtils.CleanDialInput(PhoneNumber);
+         if (string.IsNullOrEmpty(number)) return;
+ 
+-        await phoneLineService.DialAsync(number);
++        await SubmitManualDialAsync(number);
+     }
+ 
++    private async Task SubmitManualDialAsync(string number, bool fromHistory = false)
++    {
++        if (fromHistory) RequestShowDialer();
++        if (manualDialInProgress || externalCoordinator.IsBusy)
++        {
++            DialStatus = "Another call request is already in progress.";
++            return;
++        }
++        manualDialInProgress = true;
++        displayExternalDialStatus = false;
++        CanCancelExternalDial = false;
++        if (fromHistory)
++        {
++            ClearDialContactVisual();
++            PhoneNumber = number;
++        }
++        try { DialStatus = FormatDialResult(await phoneLineService.DialAsync(number)); }
++        catch (Exception ex) { DialStatus = $"ApiError: Phone API failed. ({ex.HResult:X8})"; }
++        finally { manualDialInProgress = false; }
++    }
+     public void ToggleSelectingCallLog(CallLog callLog)
+     {
+         if (SelectedCallLog == callLog)
+@@ -357,7 +420,7 @@ public sealed partial class CallsPageViewModel : BaseViewModel
+         var number = callLog.CallContact.Address;
+         if (string.IsNullOrWhiteSpace(number)) return;
+ 
+-        await phoneLineService.DialAsync(number);
++        await SubmitManualDialAsync(number, fromHistory: true);
+     }
+ 
+     [RelayCommand]
+diff --git a/src/Sefirah/Views/CallsPage.xaml b/src/Sefirah/Views/CallsPage.xaml
+index 42a2d5d..3265e89 100644
+--- a/src/Sefirah/Views/CallsPage.xaml
++++ b/src/Sefirah/Views/CallsPage.xaml
+@@ -1,4 +1,4 @@
+-﻿<Page
++<Page
+     x:Class="Sefirah.Views.CallsPage"
+     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+@@ -200,6 +200,11 @@
+             Grid.Column="1"
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Stretch">
++            <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="12" Spacing="6" Canvas.ZIndex="2">
++                <TextBlock Text="{x:Bind ViewModel.DialStatus, Mode=OneWay}" TextWrapping="Wrap" TextAlignment="Center" />
++                <Button Content="Cancel waiting call" HorizontalAlignment="Center" Click="CancelExternalDial_Click"
++                    Visibility="{x:Bind ViewModel.CanCancelExternalDial, Mode=OneWay, Converter={StaticResource BooleanToVisibilityConverter}}" />
++            </StackPanel>
+             <Button
+                 x:Name="DialerBackButton"
+                 Width="40"
+diff --git a/src/Sefirah/Views/CallsPage.xaml.cs b/src/Sefirah/Views/CallsPage.xaml.cs
+index ceb26bf..a9916f3 100644
+--- a/src/Sefirah/Views/CallsPage.xaml.cs
++++ b/src/Sefirah/Views/CallsPage.xaml.cs
+@@ -295,6 +295,8 @@ public sealed partial class CallsPage : Page
+         ContactsFlyout.Hide();
+     }
+ 
++    private void CancelExternalDial_Click(object sender, RoutedEventArgs e) => ViewModel.CancelExternalDial();
++
+     private async void DialButton_Click(object sender, RoutedEventArgs e)
+     {
+         await ViewModel.DialAsync();
