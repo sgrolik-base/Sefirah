@@ -88,6 +88,8 @@ Poznámka k Task 2 (logický mod 0007): implementace a review opravy tvoří ví
 
 Takto vznikly patche 0007–0015 z `feat/sales-integrations-2` (892ff6f, 4. 12. 2026): přehrání na `mods/BASE` dává strom `src` shodný s větví (`7864456`). Patch 0015 byl týž den obnoven po opravách finálního review (lineární commit se stromem větve nad 0014, ostatní patche byte-identické); přehrání 0001–0015 na `mods/BASE` dává strom `src` `570c3d7`, shodný s větví.
 
+Patche 0016 (call events) a 0017 (záložka Sales) vznikly 4. 12. 2026 stejně, jen bez dočasné větve: `git commit-tree ae2b61f^{tree} -p d042327` a `git commit-tree 0c1f55f^{tree} -p <0016>`, pak `git format-patch d042327..<0017> --start-number 16 -- src`. Patche 0001–0015 zůstaly byte-identické; přehrání 0001–0017 na `mods/BASE` dává strom `src` `a8a2552`, shodný s `master` 0c1f55f. Pozor: `export-mods.ps1` přímo z `master` by linku B (na master dva souhrnné commity b2717a1 + d042327) slil do dvou patchů a přečísloval 0009+; proto ne.
+
 Dočasné větve `export/mods-20261203` a `wip/patches-20261203` zůstaly (mazání větví agentem blokuje hook); smazat ručně: `git branch -D export/mods-20261203 wip/patches-20261203`.
 
 ### 0008 – Ochrana konceptů, fronta aktivací a obnova linky (Task 3)

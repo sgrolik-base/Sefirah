@@ -1,0 +1,674 @@
+From 5404ee670a0083c0a1af6967fcada0a137a76eff Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:13:38 +0100
+Subject: [PATCH 16/17] feat: call events for Call Cockpit (mod 0016)
+
+---
+ .../Data/Contracts/IGeneralSettingsService.cs |  10 +
+ src/Sefirah/Features/CallFeature.cs           |  91 ++++++++-
+ src/Sefirah/Helpers/AppLifecycleHelper.cs     |   1 +
+ src/Sefirah/Services/CallEventPublisher.cs    | 110 +++++++++++
+ src/Sefirah/Services/CallEventQueue.cs        |  63 +++++++
+ src/Sefirah/Services/CallEventTracker.cs      | 173 ++++++++++++++++++
+ .../Settings/GeneralSettingsService.cs        |  12 ++
+ .../ViewModels/Settings/GeneralViewModel.cs   |  27 +++
+ src/Sefirah/Views/Settings/GeneralPage.xaml   |  15 ++
+ 9 files changed, 500 insertions(+), 2 deletions(-)
+ create mode 100644 src/Sefirah/Services/CallEventPublisher.cs
+ create mode 100644 src/Sefirah/Services/CallEventQueue.cs
+ create mode 100644 src/Sefirah/Services/CallEventTracker.cs
+
+diff --git a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+index a82c4f3..02c1f37 100644
+--- a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
++++ b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+@@ -34,6 +34,16 @@ public interface IGeneralSettingsService : IBaseSettingsService, INotifyProperty
+     /// </summary>
+     bool ExportCallLog { get; set; }
+ 
++    /// <summary>
++    /// Gets or sets whether call events (dial, ringing, active, ended) are sent to the local Call Cockpit.
++    /// </summary>
++    bool SendCallEvents { get; set; }
++
++    /// <summary>
++    /// Gets or sets the Call Cockpit endpoint (only http://127.0.0.1 or http://localhost is used).
++    /// </summary>
++    string CallCockpitUrl { get; set; }
++
+     /// <summary>
+     /// Gets or sets how many days of call history the export and finished (Done/Failed) outbox entries keep. 0 = keep (no purge).
+     /// </summary>
+diff --git a/src/Sefirah/Features/CallFeature.cs b/src/Sefirah/Features/CallFeature.cs
+index 2dbb45d..989d293 100644
+--- a/src/Sefirah/Features/CallFeature.cs
++++ b/src/Sefirah/Features/CallFeature.cs
+@@ -1,6 +1,8 @@
++using System.Collections.Concurrent;
+ using CommunityToolkit.WinUI;
+ using Sefirah.Data.AppDatabase.Repository;
+ using Sefirah.Data.Models;
++using Sefirah.Services;
+ using Sefirah.ViewModels;
+ using Sefirah.Views.WindowViews;
+ 
+@@ -12,9 +14,11 @@ public class CallFeature(
+     CallLogRepository callLogRepository,
+     ContactRepository contactRepository,
+     IDeviceManager deviceManager,
++    CallEventPublisher callEvents,
+     ILogger logger) : ICallFeature
+ {
+     private CallWindow? ActiveCallWindow { get; set; }
++    private readonly ConcurrentDictionary<string, IPhoneCall> ringingCalls = new(StringComparer.Ordinal);
+     public CallSessionViewModel? PrimaryCall { get; private set; }
+     public CallSessionViewModel? SecondaryCall { get; private set; }
+ 
+@@ -33,6 +37,7 @@ public class CallFeature(
+         if (callInfo.CallState is CallState.InProgress)
+         {
+             var callTag = BuildCallTag(device.Id, callInfo.PhoneNumber);
++            PublishCallInfoEvent(callTag, CallEventPayload.Active, null, callInfo.PhoneNumber, callInfo.ContactInfo?.DisplayName);
+             await platformNotificationHandler.RemoveNotificationByTag(callTag);
+             return;
+         }
+@@ -49,6 +54,9 @@ public class CallFeature(
+                 callInfo.PhoneNumber,
+                 callInfo.ContactInfo?.DisplayName);
+ 
++            PublishCallInfoEvent(callTag, callInfo.CallState is CallState.Ringing ? CallEventPayload.Ringing : CallEventPayload.Ended,
++                CallEventPayload.Incoming, callInfo.PhoneNumber, contact.DisplayName);
++
+             var icon = contact.HasAvatar ? await contact.GetToastAvatarUriAsync() : null;
+             var title = callInfo.CallState is CallState.Ringing ? "CallIncoming".GetLocalizedResource() : "CallMissed".GetLocalizedResource();
+             await platformNotificationHandler.ShowCallNotification(title, contact.DisplayName, callTag, callInfo.CallState, icon);
+@@ -61,6 +69,73 @@ public class CallFeature(
+ 
+     private static string BuildCallTag(string deviceId, string phoneNumber) => $"call_{deviceId}_{phoneNumber}";
+ 
++    private void PublishCallInfoEvent(string callTag, string type, string? direction, string phoneNumber, string? displayName)
++    {
++        if (callEvents.IsEnabled)
++            callEvents.Publish(callEvents.CallIdForKey(callTag, type), type, direction, phoneNumber, displayName);
++    }
++
++    /// <summary>
++    /// Queues the call event matching the call's current status (once per type and call); never throws.
++    /// The status is read now, so events are queued in the order they are observed; number and name are resolved on the queue.
++    /// </summary>
++    private void PublishCallEvent(IPhoneCall call)
++    {
++        try
++        {
++            var status = call.Status;
++            var type = CallEventPayload.TypeForStatus(status);
++            var callId = call.CallId;
++            if (type is null || !callEvents.IsEnabled || callEvents.WasSent(callId, type))
++                return;
++
++            var direction = status is CallingPhoneCallStatus.Incoming || ringingCalls.ContainsKey(callId) ? CallEventPayload.Incoming
++                : status is CallingPhoneCallStatus.Dialing ? CallEventPayload.Outgoing
++                : null;
++            callEvents.Publish(callId, type, direction, async () =>
++            {
++                var info = await call.GetPhoneCallInfoAsync();
++                var contact = contactRepository.GetContact(ResolveDeviceId(call), info.PhoneNumber, info.DisplayName);
++                return (info.PhoneNumber, contact.DisplayName);
++            });
++        }
++        catch (Exception ex)
++        {
++            logger.Debug("Failed to publish call event.", ex);
++        }
++    }
++
++    private void OnTrackedCallStatusChanged(object? sender, EventArgs e)
++    {
++        if (sender is IPhoneCall call)
++            PublishCallEvent(call);
++    }
++
++    /// <summary>
++    /// Keeps a ringing call alive until it ends so a missed or rejected call still sends "ended".
++    /// Subscribes first, then re-reads the status, so a call that ends right away is not missed.
++    /// </summary>
++    private bool WatchRingingCall(IPhoneCall call)
++    {
++        if (!callEvents.IsEnabled || !ringingCalls.TryAdd(call.CallId, call))
++            return false;
++
++        call.StatusChanged += OnRingingCallStatusChanged;
++        OnRingingCallStatusChanged(call, EventArgs.Empty);
++        return true;
++    }
++
++    private void OnRingingCallStatusChanged(object? sender, EventArgs e)
++    {
++        if (sender is not IPhoneCall call)
++            return;
++
++        PublishCallEvent(call);
++        if (call.Status is CallingPhoneCallStatus.Ended or CallingPhoneCallStatus.Lost
++            && ringingCalls.TryRemove(call.CallId, out _))
++            call.Dispose();
++    }
++
+     private async void OnPhoneLineCallStateChanged(object? sender, IPhoneCall call)
+     {
+         var callId = call.CallId;
+@@ -70,16 +145,21 @@ public class CallFeature(
+             {
+                 case CallingPhoneCallStatus.Ended:
+                 case CallingPhoneCallStatus.Lost:
++                    PublishCallEvent(call);
+                     await platformNotificationHandler.RemoveNotificationsByTagAndGroup(callId, Constants.Notification.IncomingPhoneCallGroup);
+                     call.Dispose();
+                     break;
+ 
+                 case CallingPhoneCallStatus.Incoming:
+                 {
++                    var watched = WatchRingingCall(call);
++                    if (!watched)
++                        PublishCallEvent(call);
+                     var title = "CallIncoming".GetLocalizedResource();
+                     var (displayName, _, avatarUri) = await GetContactInfoAsync(call);
+                     var transportDeviceId = call.TransportDeviceId;
+-                    call.Dispose();
++                    if (!watched)
++                        call.Dispose();
+                     try
+                     {
+                         await platformNotificationHandler.ShowCallNotification(callId, transportDeviceId, title, displayName, avatarUri);
+@@ -92,6 +172,9 @@ public class CallFeature(
+                 }
+ 
+                 default:
++                    // Subscribe before the UI-thread hop, then re-read the status, so a call that ends meanwhile still sends "ended".
++                    call.StatusChanged += OnTrackedCallStatusChanged;
++                    PublishCallEvent(call);
+                     await App.MainWindow.DispatcherQueue.EnqueueAsync(async () =>
+                     {
+                         try
+@@ -152,7 +235,9 @@ public class CallFeature(
+         catch (Exception ex)
+         {
+             logger.Warn($"Failed to handle call state change for {callId}.", ex);
+-            call.Dispose();
++            // A watched ringing call stays alive until it ends; the watcher disposes it.
++            if (!(ringingCalls.TryGetValue(callId, out var watchedCall) && ReferenceEquals(watchedCall, call)))
++                call.Dispose();
+         }
+     }
+ 
+@@ -164,6 +249,8 @@ public class CallFeature(
+             return;
+         }
+ 
++        callEvents.Publish(endedCallId, CallEventPayload.Ended, null, null, null);
++
+         var sessionsChanged = false;
+ 
+         if (PrimaryCall?.CallId == endedCallId)
+diff --git a/src/Sefirah/Helpers/AppLifecycleHelper.cs b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+index 8363b8e..6dad938 100644
+--- a/src/Sefirah/Helpers/AppLifecycleHelper.cs
++++ b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+@@ -134,6 +134,7 @@ public static class AppLifecycleHelper
+                 .AddFeature<IPlaySoundFeature, PlaySoundFeature>()
+                 .AddFeature<IActionFeature, ActionFeature>()
+                 .AddSingleton<IFileTransferService, FileTransferService>()
++                .AddSingleton<CallEventPublisher>()
+                 .AddFeature<ISmsFeature, SmsFeature>()
+                 .AddFeature<ICallFeature, CallFeature>()
+ 
+diff --git a/src/Sefirah/Services/CallEventPublisher.cs b/src/Sefirah/Services/CallEventPublisher.cs
+new file mode 100644
+index 0000000..3260192
+--- /dev/null
++++ b/src/Sefirah/Services/CallEventPublisher.cs
+@@ -0,0 +1,110 @@
++using System.Net.Http;
++using System.Text;
++using Sefirah.Utils;
++
++namespace Sefirah.Services;
++
++/// <summary>
++/// Sends call events to the local Call Cockpit server (1.5 s timeout) and appends them to
++/// Documents\Sefirah\call-events.jsonl. Events are delivered one at a time in the order they were
++/// published, on a background queue. Never throws and never blocks the caller.
++/// </summary>
++public sealed class CallEventPublisher
++{
++    private static readonly HttpClient Http = new(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false })
++    {
++        Timeout = TimeSpan.FromSeconds(1.5)
++    };
++
++    public static string EventsFile { get; } = Path.Combine(CallLogExporter.ExportFolder, "call-events.jsonl");
++
++    private readonly IGeneralSettingsService settings;
++    private readonly ILogger logger;
++    private readonly CallEventTracker tracker = new();
++    private readonly CallEventQueue queue;
++
++    public CallEventPublisher(IGeneralSettingsService settings, ILogger logger)
++    {
++        this.settings = settings;
++        this.logger = logger;
++        queue = new CallEventQueue(ex => logger.Debug("Failed to deliver call event.", ex));
++    }
++
++    public bool IsEnabled => settings.SendCallEvents;
++
++    public bool WasSent(string callId, string type) => tracker.WasSent(callId, type);
++
++    public string CallIdForKey(string key, string type) => tracker.CallIdForKey(key, type, DateTimeOffset.Now);
++
++    public void Publish(string callId, string type, string? direction, string? rawNumber, string? displayName) =>
++        Publish(callId, type, direction, () => Task.FromResult<(string?, string?)>((rawNumber, displayName)));
++
++    /// <summary>
++    /// Queues the event in call order; <paramref name="details"/> (number, contact name) is resolved on the queue,
++    /// so a slow lookup never lets a later event overtake an earlier one.
++    /// </summary>
++    public void Publish(string callId, string type, string? direction, Func<Task<(string? Number, string? Name)>> details)
++    {
++        try
++        {
++            if (!IsEnabled || string.IsNullOrEmpty(callId))
++                return;
++
++            var now = DateTimeOffset.Now;
++            var url = settings.CallCockpitUrl;
++            queue.Enqueue(() => DeliverAsync(callId, type, direction, details, now, url));
++        }
++        catch (Exception ex)
++        {
++            logger.Debug($"Failed to publish call event {type} for {callId}.", ex);
++        }
++    }
++
++    private async Task DeliverAsync(string callId, string type, string? direction,
++        Func<Task<(string? Number, string? Name)>> details, DateTimeOffset now, string url)
++    {
++        if (tracker.WasSent(callId, type))
++            return;
++
++        string? number = null, name = null;
++        try
++        {
++            (number, name) = await details().ConfigureAwait(false);
++        }
++        catch (Exception ex)
++        {
++            logger.Debug($"Failed to read call details for {callId}.", ex);
++        }
++
++        var callEvent = tracker.Observe(callId, type, number, name, now, direction);
++        if (callEvent is null)
++            return;
++
++        var json = CallEventPayload.ToJson(callEvent);
++        try
++        {
++            Directory.CreateDirectory(CallLogExporter.ExportFolder);
++            await CallEventLogFile.AppendLineAsync(EventsFile, json).ConfigureAwait(false);
++        }
++        catch (Exception ex)
++        {
++            logger.Debug("Failed to append call event to call-events.jsonl.", ex);
++        }
++
++        if (!CallEventPayload.IsAllowedUrl(url))
++        {
++            logger.Debug("Call Cockpit URL is not a http://127.0.0.1 or http://localhost address; event not sent.");
++            return;
++        }
++
++        try
++        {
++            using var content = new StringContent(json, Encoding.UTF8, "application/json");
++            using var response = await Http.PostAsync(url, content).ConfigureAwait(false);
++        }
++        catch (Exception ex)
++        {
++            logger.Debug("Call Cockpit did not accept the call event.", ex);
++        }
++    }
++}
+diff --git a/src/Sefirah/Services/CallEventQueue.cs b/src/Sefirah/Services/CallEventQueue.cs
+new file mode 100644
+index 0000000..a39881c
+--- /dev/null
++++ b/src/Sefirah/Services/CallEventQueue.cs
+@@ -0,0 +1,63 @@
++using System.Threading.Channels;
++
++namespace Sefirah.Services;
++
++/// <summary>
++/// Runs queued work one item at a time, strictly in the order it was enqueued, on a single background reader.
++/// A failing item is reported to <paramref name="onError"/> and does not stop the queue.
++/// </summary>
++public sealed class CallEventQueue
++{
++    private readonly Channel<Func<Task>> channel =
++        Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions { SingleReader = true });
++    private readonly Action<Exception> onError;
++
++    public CallEventQueue(Action<Exception> onError)
++    {
++        this.onError = onError;
++        Completion = Task.Run(ReadAsync);
++    }
++
++    /// <summary>Finishes after <see cref="Complete"/> once every queued item has run.</summary>
++    public Task Completion { get; }
++
++    public bool Enqueue(Func<Task> work) => channel.Writer.TryWrite(work);
++
++    public void Complete() => channel.Writer.TryComplete();
++
++    private async Task ReadAsync()
++    {
++        await foreach (var work in channel.Reader.ReadAllAsync().ConfigureAwait(false))
++        {
++            try
++            {
++                await work().ConfigureAwait(false);
++            }
++            catch (Exception ex)
++            {
++                onError(ex);
++            }
++        }
++    }
++}
++
++/// <summary>Appends lines to the call-events jsonl, keeping one previous file once it grows too large.</summary>
++public static class CallEventLogFile
++{
++    public const long MaxBytes = 5 * 1024 * 1024;
++
++    public static string RotatedPath(string path) =>
++        Path.Combine(Path.GetDirectoryName(path) ?? string.Empty, Path.GetFileNameWithoutExtension(path) + ".1" + Path.GetExtension(path));
++
++    public static bool NeedsRotation(long currentLength, long maxBytes) => currentLength > maxBytes;
++
++    /// <summary>When the file exceeds <paramref name="maxBytes"/>, renames it to name.1.ext (replacing an older one) before appending.</summary>
++    public static async Task AppendLineAsync(string path, string line, long maxBytes = MaxBytes)
++    {
++        var file = new FileInfo(path);
++        if (file.Exists && NeedsRotation(file.Length, maxBytes))
++            File.Move(path, RotatedPath(path), overwrite: true);
++
++        await File.AppendAllTextAsync(path, line + "\n").ConfigureAwait(false);
++    }
++}
+diff --git a/src/Sefirah/Services/CallEventTracker.cs b/src/Sefirah/Services/CallEventTracker.cs
+new file mode 100644
+index 0000000..f600573
+--- /dev/null
++++ b/src/Sefirah/Services/CallEventTracker.cs
+@@ -0,0 +1,173 @@
++using System.Globalization;
++using System.Text.Json;
++using System.Text.Json.Serialization;
++using Sefirah.Data.Enums;
++using Sefirah.Utils;
++
++namespace Sefirah.Services;
++
++/// <summary>
++/// One call event for the Call Cockpit (contract v1: dial | ringing | active | ended).
++/// </summary>
++public sealed record CockpitCallEvent(
++    [property: JsonPropertyName("v")] int V,
++    [property: JsonPropertyName("source")] string Source,
++    [property: JsonPropertyName("call_id")] string CallId,
++    [property: JsonPropertyName("type")] string Type,
++    [property: JsonPropertyName("direction")] string Direction,
++    [property: JsonPropertyName("number")] string Number,
++    [property: JsonPropertyName("contact_name")] string? ContactName,
++    [property: JsonPropertyName("ts")] string Ts);
++
++/// <summary>
++/// Pure helpers for building call events (no I/O, unit-tested in tests/Sefirah.LogicChecks).
++/// </summary>
++public static class CallEventPayload
++{
++    public const string Dial = "dial";
++    public const string Ringing = "ringing";
++    public const string Active = "active";
++    public const string Ended = "ended";
++
++    public const string Incoming = "incoming";
++    public const string Outgoing = "outgoing";
++
++    public const string DefaultUrl = "http://127.0.0.1:8787/api/call-event";
++
++    private const int MaxNameLength = 200;
++
++    public static string? TypeForStatus(CallingPhoneCallStatus status) => status switch
++    {
++        CallingPhoneCallStatus.Dialing => Dial,
++        CallingPhoneCallStatus.Incoming => Ringing,
++        CallingPhoneCallStatus.Talking => Active,
++        CallingPhoneCallStatus.Ended or CallingPhoneCallStatus.Lost => Ended,
++        _ => null,
++    };
++
++    /// <summary>Digits with a leading '+', E.164 when the number can be parsed.</summary>
++    public static string CleanNumber(string? raw) =>
++        string.IsNullOrWhiteSpace(raw) ? string.Empty : PhoneNumberUtils.CleanDialInput(PhoneNumberUtils.Normalize(raw));
++
++    /// <summary>Contact name, or null when there is none or it is only a number.</summary>
++    public static string? ContactNameOrNull(string? displayName)
++    {
++        var name = displayName?.Trim();
++        if (string.IsNullOrEmpty(name) || PhoneNumberUtils.IsPhoneNumber(name))
++            return null;
++        return name.Length > MaxNameLength ? name[..MaxNameLength] : name;
++    }
++
++    /// <summary>Only http://127.0.0.1 or http://localhost targets are allowed.</summary>
++    public static bool IsAllowedUrl(string? url) =>
++        Uri.TryCreate(url, UriKind.Absolute, out var uri)
++        && uri.Scheme == Uri.UriSchemeHttp
++        && string.IsNullOrEmpty(uri.UserInfo)
++        && (uri.Host == "127.0.0.1" || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase));
++
++    public static string FormatTimestamp(DateTimeOffset time) =>
++        time.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
++
++    public static string ToJson(CockpitCallEvent callEvent) => JsonSerializer.Serialize(callEvent);
++}
++
++/// <summary>
++/// Remembers what was already sent per call so each event type goes out at most once per call_id.
++/// Thread-safe; keeps only the most recent calls.
++/// </summary>
++public sealed class CallEventTracker
++{
++    private const int MaxCalls = 256;
++
++    /// <summary>Events for the same key closer together than this belong to the same call.</summary>
++    public static readonly TimeSpan KeyWindow = TimeSpan.FromSeconds(60);
++
++    private sealed class CallState
++    {
++        public readonly HashSet<string> Sent = [];
++        public string? Direction;
++        public string Number = string.Empty;
++        public string? ContactName;
++    }
++
++    private readonly Lock gate = new();
++    private readonly Dictionary<string, CallState> calls = new(StringComparer.Ordinal);
++    private readonly Queue<string> order = new();
++    private readonly Dictionary<string, (string Id, DateTimeOffset LastSeen)> openCallIdByKey = new(StringComparer.Ordinal);
++
++    public int OpenKeyCount
++    {
++        get { lock (gate) return openCallIdByKey.Count; }
++    }
++
++    public bool WasSent(string callId, string type)
++    {
++        lock (gate)
++            return calls.TryGetValue(callId, out var state) && state.Sent.Contains(type);
++    }
++
++    /// <summary>
++    /// Returns the event to send, or null when this type was already sent for the call.
++    /// Direction comes from the caller (null = unknown), else ringing means incoming and dial outgoing;
++    /// the first known direction sticks, and "outgoing" is used only while none is known.
++    /// Number and contact name seen earlier fill in later events that lack them.
++    /// </summary>
++    public CockpitCallEvent? Observe(string callId, string type, string? rawNumber, string? displayName, DateTimeOffset now, string? direction = null)
++    {
++        lock (gate)
++        {
++            if (!calls.TryGetValue(callId, out var state))
++            {
++                state = new CallState();
++                calls[callId] = state;
++                order.Enqueue(callId);
++                while (order.Count > MaxCalls)
++                    calls.Remove(order.Dequeue());
++            }
++
++            if (!state.Sent.Add(type))
++                return null;
++
++            var number = CallEventPayload.CleanNumber(rawNumber);
++            if (number.Length > 0)
++                state.Number = number;
++            state.ContactName = CallEventPayload.ContactNameOrNull(displayName) ?? state.ContactName;
++            state.Direction ??= direction ?? type switch
++            {
++                CallEventPayload.Ringing => CallEventPayload.Incoming,
++                CallEventPayload.Dial => CallEventPayload.Outgoing,
++                _ => null,
++            };
++
++            return new CockpitCallEvent(1, "sefirah", callId, type, state.Direction ?? CallEventPayload.Outgoing, state.Number, state.ContactName,
++                CallEventPayload.FormatTimestamp(now));
++        }
++    }
++
++    /// <summary>
++    /// Call id for sources without one (e.g. phone app call notifications keyed by device + number).
++    /// Reuses the open call for the key while its events are at most <see cref="KeyWindow"/> apart;
++    /// "ended" closes the call, so only "ended" or a longer gap starts a new call_id.
++    /// Keys idle longer than the window are dropped and at most MaxCalls keys are kept.
++    /// </summary>
++    public string CallIdForKey(string key, string type, DateTimeOffset now)
++    {
++        lock (gate)
++        {
++            foreach (var stale in openCallIdByKey.Where(p => now - p.Value.LastSeen > KeyWindow).Select(p => p.Key).ToList())
++                openCallIdByKey.Remove(stale);
++
++            var id = openCallIdByKey.TryGetValue(key, out var open) ? open.Id : "sefirah-" + Guid.NewGuid().ToString("N");
++            if (type == CallEventPayload.Ended)
++            {
++                openCallIdByKey.Remove(key);
++                return id;
++            }
++
++            openCallIdByKey[key] = (id, now);
++            while (openCallIdByKey.Count > MaxCalls)
++                openCallIdByKey.Remove(Enumerable.MinBy(openCallIdByKey, p => p.Value.LastSeen).Key);
++            return id;
++        }
++    }
++}
+diff --git a/src/Sefirah/Services/Settings/GeneralSettingsService.cs b/src/Sefirah/Services/Settings/GeneralSettingsService.cs
+index f6999e3..ecfc012 100644
+--- a/src/Sefirah/Services/Settings/GeneralSettingsService.cs
++++ b/src/Sefirah/Services/Settings/GeneralSettingsService.cs
+@@ -59,6 +59,18 @@ internal sealed partial class GeneralSettingsService : BaseObservableJsonSetting
+         set => Set(value);
+     }
+ 
++    public bool SendCallEvents
++    {
++        get => Get(true);
++        set => Set(value);
++    }
++
++    public string CallCockpitUrl
++    {
++        get => Get(CallEventPayload.DefaultUrl);
++        set => Set(value);
++    }
++
+     public Theme Theme
+     {
+         get => Get(Theme.Default);
+diff --git a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+index a626613..9e9ae3f 100644
+--- a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
++++ b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+@@ -195,6 +195,33 @@ public sealed partial class GeneralViewModel : BaseViewModel
+ 
+     public string CallLogExportFolder => CallLogExporter.ExportFolder;
+ 
++    public bool SendCallEvents
++    {
++        get => UserSettingsService.GeneralSettingsService.SendCallEvents;
++        set
++        {
++            if (value != UserSettingsService.GeneralSettingsService.SendCallEvents)
++            {
++                UserSettingsService.GeneralSettingsService.SendCallEvents = value;
++                OnPropertyChanged();
++            }
++        }
++    }
++
++    public string CallCockpitUrl
++    {
++        get => UserSettingsService.GeneralSettingsService.CallCockpitUrl;
++        set
++        {
++            var url = value?.Trim() ?? string.Empty;
++            if (url != UserSettingsService.GeneralSettingsService.CallCockpitUrl)
++            {
++                UserSettingsService.GeneralSettingsService.CallCockpitUrl = url;
++                OnPropertyChanged();
++            }
++        }
++    }
++
+     public Dictionary<int, string> CallLogRetentionTypes { get; } = new()
+     {
+         { 0, "Keep (no purge)" },
+diff --git a/src/Sefirah/Views/Settings/GeneralPage.xaml b/src/Sefirah/Views/Settings/GeneralPage.xaml
+index bb47557..8d02a5a 100644
+--- a/src/Sefirah/Views/Settings/GeneralPage.xaml
++++ b/src/Sefirah/Views/Settings/GeneralPage.xaml
+@@ -85,6 +85,21 @@
+                     <ToggleSwitch IsOn="{x:Bind ViewModel.ExportCallLog, Mode=TwoWay}" />
+                 </wuc:SettingsCard>
+ 
++                <!--  Call Cockpit events -->
++                <wuc:SettingsCard Description="Sends dial, ringing, active and ended events to the local Call Cockpit and logs them to call-events.jsonl" Header="Send call events to Call Cockpit">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE717;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <ToggleSwitch IsOn="{x:Bind ViewModel.SendCallEvents, Mode=TwoWay}" />
++                </wuc:SettingsCard>
++
++                <wuc:SettingsCard Description="Only http://127.0.0.1 or http://localhost addresses are used" Header="Call Cockpit URL">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE71B;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <TextBox MinWidth="300" Text="{x:Bind ViewModel.CallCockpitUrl, Mode=TwoWay}" />
++                </wuc:SettingsCard>
++
+                 <!--  Google Contacts (F12): off until configured; saving always needs confirmation  -->
+                 <wuc:SettingsCard Description="{x:Bind ViewModel.GoogleContactsStatus, Mode=OneWay}" Header="Ukládat klienty do Google Contacts">
+                     <wuc:SettingsCard.HeaderIcon>

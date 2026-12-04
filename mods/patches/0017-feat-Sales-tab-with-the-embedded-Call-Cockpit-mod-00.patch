@@ -1,0 +1,739 @@
+From a6f812ab8cf0c32427ae9abe72b72a1d346e1adb Mon Sep 17 00:00:00 2001
+From: sgrolik-base <313018094+sgrolik-base@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:13:38 +0100
+Subject: [PATCH 17/17] feat: Sales tab with the embedded Call Cockpit (mod
+ 0017)
+
+---
+ src/Sefirah/App.xaml.cs                       |   7 +
+ .../Data/Contracts/IGeneralSettingsService.cs |   5 +
+ src/Sefirah/Data/Enums/Preferences.cs         |   3 +-
+ src/Sefirah/Helpers/AppLifecycleHelper.cs     |   1 +
+ src/Sefirah/Services/MessageHandler.cs        |   2 +
+ src/Sefirah/Services/SalesTabSwitcher.cs      |  60 ++++++
+ .../Settings/GeneralSettingsService.cs        |   6 +
+ src/Sefirah/Strings/cs-CZ/Resources.resw      |   3 +
+ src/Sefirah/Strings/en-US/Resources.resw      |   3 +
+ src/Sefirah/Strings/en/Resources.resw         |   3 +
+ src/Sefirah/Utils/SalesCockpit.cs             | 114 ++++++++++
+ .../ViewModels/Settings/GeneralViewModel.cs   |  16 +-
+ src/Sefirah/Views/MainPage.xaml               |   8 +
+ src/Sefirah/Views/MainPage.xaml.cs            |  11 +-
+ src/Sefirah/Views/SalesPage.xaml              |  57 +++++
+ src/Sefirah/Views/SalesPage.xaml.cs           | 194 ++++++++++++++++++
+ src/Sefirah/Views/Settings/GeneralPage.xaml   |   7 +
+ 17 files changed, 496 insertions(+), 4 deletions(-)
+ create mode 100644 src/Sefirah/Services/SalesTabSwitcher.cs
+ create mode 100644 src/Sefirah/Utils/SalesCockpit.cs
+ create mode 100644 src/Sefirah/Views/SalesPage.xaml
+ create mode 100644 src/Sefirah/Views/SalesPage.xaml.cs
+
+diff --git a/src/Sefirah/App.xaml.cs b/src/Sefirah/App.xaml.cs
+index 30fa888..5adc42f 100644
+--- a/src/Sefirah/App.xaml.cs
++++ b/src/Sefirah/App.xaml.cs
+@@ -258,6 +258,13 @@ public partial class App : Application
+     private static long externalGeneration;
+     private static DialRequestReplayGuard? dialRequestReplay;
+ 
++    /// <summary>A tel:/sms: link clicked inside Sefirah (Sales tab); same path as a link opened from Windows.</summary>
++    public static void OpenExternalLink(string rawUri)
++    {
++        var link = ExternalLinkParser.Parse(rawUri);
++        QueueExternalLink(link, link is null);
++    }
++
+     private static void QueueExternalLink(ExternalLink? link, bool rejection)
+     {
+         externalGeneration++;
+diff --git a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+index 02c1f37..e066af8 100644
+--- a/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
++++ b/src/Sefirah/Data/Contracts/IGeneralSettingsService.cs
+@@ -44,6 +44,11 @@ public interface IGeneralSettingsService : IBaseSettingsService, INotifyProperty
+     /// </summary>
+     string CallCockpitUrl { get; set; }
+ 
++    /// <summary>
++    /// Gets or sets whether Sefirah switches to the Sales tab when a call starts ringing or dialing.
++    /// </summary>
++    bool SwitchToSalesOnCalls { get; set; }
++
+     /// <summary>
+     /// Gets or sets how many days of call history the export and finished (Done/Failed) outbox entries keep. 0 = keep (no purge).
+     /// </summary>
+diff --git a/src/Sefirah/Data/Enums/Preferences.cs b/src/Sefirah/Data/Enums/Preferences.cs
+index 52b12cd..568f9f4 100644
+--- a/src/Sefirah/Data/Enums/Preferences.cs
++++ b/src/Sefirah/Data/Enums/Preferences.cs
+@@ -22,7 +22,8 @@ public enum StartScreen
+     CallsDialer,
+     CallsHistory,
+     Messages,
+-    Apps
++    Apps,
++    Sales
+ }
+ 
+ public enum NotificationFilter
+diff --git a/src/Sefirah/Helpers/AppLifecycleHelper.cs b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+index 6dad938..e9cbb3f 100644
+--- a/src/Sefirah/Helpers/AppLifecycleHelper.cs
++++ b/src/Sefirah/Helpers/AppLifecycleHelper.cs
+@@ -135,6 +135,7 @@ public static class AppLifecycleHelper
+                 .AddFeature<IActionFeature, ActionFeature>()
+                 .AddSingleton<IFileTransferService, FileTransferService>()
+                 .AddSingleton<CallEventPublisher>()
++                .AddSingleton<SalesTabSwitcher>()
+                 .AddFeature<ISmsFeature, SmsFeature>()
+                 .AddFeature<ICallFeature, CallFeature>()
+ 
+diff --git a/src/Sefirah/Services/MessageHandler.cs b/src/Sefirah/Services/MessageHandler.cs
+index d678241..3e048bd 100644
+--- a/src/Sefirah/Services/MessageHandler.cs
++++ b/src/Sefirah/Services/MessageHandler.cs
+@@ -23,6 +23,7 @@ public class MessageHandler(
+     IBluetoothPairingService bluetoothPairingService,
+     IPlaySoundFeature playSoundFeature,
+     IAdbService adbService,
++    SalesTabSwitcher salesTabSwitcher,
+     ILogger<MessageHandler> logger) : IMessageHandler
+ {
+     public async void HandleMessageAsync(PairedDevice device, SocketMessage message)
+@@ -137,6 +138,7 @@ public class MessageHandler(
+                     break;
+ 
+                 case CallInfo callInfo:
++                    salesTabSwitcher.OnPhoneAppCallInfo(device, callInfo);
+                     await callFeature.HandleCallInfoAsync(device, callInfo);
+                     break;
+ 
+diff --git a/src/Sefirah/Services/SalesTabSwitcher.cs b/src/Sefirah/Services/SalesTabSwitcher.cs
+new file mode 100644
+index 0000000..f483f4d
+--- /dev/null
++++ b/src/Sefirah/Services/SalesTabSwitcher.cs
+@@ -0,0 +1,60 @@
++using Sefirah.Data.Models;
++using Sefirah.Utils;
++using Sefirah.Views;
++
++namespace Sefirah.Services;
++
++/// <summary>
++/// Switches the main window to the Sales tab once per call when it starts ringing or dialing (mod 0017).
++/// Listens to the Bluetooth line next to CallFeature and gets phone-app call info from MessageHandler.
++/// </summary>
++public sealed class SalesTabSwitcher
++{
++    private readonly SalesAutoSwitchGate gate = new();
++    private readonly IGeneralSettingsService settings;
++    private readonly ILogger logger;
++
++    public SalesTabSwitcher(IPhoneLineService phoneLineService, IGeneralSettingsService settings, ILogger logger)
++    {
++        this.settings = settings;
++        this.logger = logger;
++        phoneLineService.CallStateChanged += OnCallStateChanged;
++    }
++
++    private void OnCallStateChanged(object? sender, IPhoneCall call)
++    {
++        try
++        {
++            if (gate.ShouldSwitch(settings.SwitchToSalesOnCalls, call.CallId, call.Status))
++                SwitchToSales();
++        }
++        catch (Exception ex)
++        {
++            logger.Debug("Failed to switch to the Sales tab.", ex);
++        }
++    }
++
++    /// <summary>Phone-app call info (no Bluetooth line); ignored when the Bluetooth line handles calls.</summary>
++    public void OnPhoneAppCallInfo(PairedDevice device, CallInfo callInfo)
++    {
++        if (!string.IsNullOrEmpty(device.CallsTransportDeviceId))
++            return;
++
++        var key = $"app_{device.Id}_{callInfo.PhoneNumber}";
++        if (callInfo.CallState is not CallState.Ringing)
++        {
++            gate.Forget(key);
++            return;
++        }
++
++        if (gate.ShouldSwitch(settings.SwitchToSalesOnCalls, key, CallingPhoneCallStatus.Incoming))
++            SwitchToSales();
++    }
++
++    private static void SwitchToSales() =>
++        App.MainWindow?.DispatcherQueue.TryEnqueue(() =>
++        {
++            if (App.MainWindow?.Content is Frame { Content: MainPage mainPage })
++                mainPage.NavigateToPage("Sales");
++        });
++}
+diff --git a/src/Sefirah/Services/Settings/GeneralSettingsService.cs b/src/Sefirah/Services/Settings/GeneralSettingsService.cs
+index ecfc012..47130ed 100644
+--- a/src/Sefirah/Services/Settings/GeneralSettingsService.cs
++++ b/src/Sefirah/Services/Settings/GeneralSettingsService.cs
+@@ -71,6 +71,12 @@ internal sealed partial class GeneralSettingsService : BaseObservableJsonSetting
+         set => Set(value);
+     }
+ 
++    public bool SwitchToSalesOnCalls
++    {
++        get => Get(true);
++        set => Set(value);
++    }
++
+     public Theme Theme
+     {
+         get => Get(Theme.Default);
+diff --git a/src/Sefirah/Strings/cs-CZ/Resources.resw b/src/Sefirah/Strings/cs-CZ/Resources.resw
+index 84d86b0..ebb9b26 100644
+--- a/src/Sefirah/Strings/cs-CZ/Resources.resw
++++ b/src/Sefirah/Strings/cs-CZ/Resources.resw
+@@ -357,6 +357,9 @@
+   <data name="Apps" xml:space="preserve">
+     <value>Aplikace</value>
+   </data>
++  <data name="Sales" xml:space="preserve">
++    <value>Sales</value>
++  </data>
+   <data name="NewMessage" xml:space="preserve">
+     <value>Nová zpráva</value>
+   </data>
+diff --git a/src/Sefirah/Strings/en-US/Resources.resw b/src/Sefirah/Strings/en-US/Resources.resw
+index 2906f73..ceb4a41 100644
+--- a/src/Sefirah/Strings/en-US/Resources.resw
++++ b/src/Sefirah/Strings/en-US/Resources.resw
+@@ -394,6 +394,9 @@ page.</value>
+   <data name="Apps" xml:space="preserve">
+     <value>Apps</value>
+   </data>
++  <data name="Sales" xml:space="preserve">
++    <value>Sales</value>
++  </data>
+   <data name="NewMessage" xml:space="preserve">
+     <value>New message</value>
+   </data>
+diff --git a/src/Sefirah/Strings/en/Resources.resw b/src/Sefirah/Strings/en/Resources.resw
+index 63ea3a1..3f199f2 100644
+--- a/src/Sefirah/Strings/en/Resources.resw
++++ b/src/Sefirah/Strings/en/Resources.resw
+@@ -394,6 +394,9 @@ page.</value>
+   <data name="Apps" xml:space="preserve">
+     <value>Apps</value>
+   </data>
++  <data name="Sales" xml:space="preserve">
++    <value>Sales</value>
++  </data>
+   <data name="NewMessage" xml:space="preserve">
+     <value>New message</value>
+   </data>
+diff --git a/src/Sefirah/Utils/SalesCockpit.cs b/src/Sefirah/Utils/SalesCockpit.cs
+new file mode 100644
+index 0000000..bbd84ab
+--- /dev/null
++++ b/src/Sefirah/Utils/SalesCockpit.cs
+@@ -0,0 +1,114 @@
++using Sefirah.Data.Enums;
++using Sefirah.Services;
++
++namespace Sefirah.Utils;
++
++/// <summary>What the Sales tab does with a navigation or new-window request from the embedded Call Cockpit.</summary>
++public enum CockpitLinkAction
++{
++    /// <summary>Same origin as the cockpit page: stays in the WebView.</summary>
++    Allow,
++    /// <summary>tel: / sms: / smsto:: handled by Sefirah's own dialer or SMS draft.</summary>
++    Telephony,
++    /// <summary>Other http(s) page: opened in the default browser.</summary>
++    Browser,
++    /// <summary>Anything else: cancelled.</summary>
++    Block
++}
++
++/// <summary>
++/// Pure helpers for the Sales tab (no I/O, unit-tested in tests/Sefirah.LogicChecks).
++/// </summary>
++public static class SalesCockpit
++{
++    public const string PagePath = "/cockpit";
++
++    public const string StartScript = @"C:\Users\s.grolik\Desktop\Work Folder\Klientska_DB\START_COCKPIT.bat";
++
++    /// <summary>Origin of the Call Cockpit URL setting + "/cockpit"; null when the setting is not an allowed loopback address.</summary>
++    public static Uri? PageUri(string? callCockpitUrl)
++    {
++        if (!CallEventPayload.IsAllowedUrl(callCockpitUrl))
++            return null;
++        var uri = new Uri(callCockpitUrl!);
++        return new Uri(uri.GetLeftPart(UriPartial.Authority) + PagePath);
++    }
++
++    /// <summary>Decides where a link goes. A new window never opens inside Sefirah, so same-origin pages go to the browser then.</summary>
++    public static CockpitLinkAction Classify(string? target, Uri page, bool newWindow = false)
++    {
++        if (string.IsNullOrWhiteSpace(target))
++            return CockpitLinkAction.Block;
++
++        var colon = target.IndexOf(':');
++        var scheme = colon > 0 ? target[..colon].Trim() : string.Empty;
++        if (scheme.Equals("tel", StringComparison.OrdinalIgnoreCase)
++            || scheme.Equals("sms", StringComparison.OrdinalIgnoreCase)
++            || scheme.Equals("smsto", StringComparison.OrdinalIgnoreCase))
++            return CockpitLinkAction.Telephony;
++
++        if (!Uri.TryCreate(target, UriKind.Absolute, out var uri)
++            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
++            return CockpitLinkAction.Block;
++
++        return IsSameOrigin(uri, page) && !newWindow ? CockpitLinkAction.Allow : CockpitLinkAction.Browser;
++    }
++
++    private static bool IsSameOrigin(Uri uri, Uri page) =>
++        uri.Scheme == page.Scheme
++        && string.Equals(uri.Host, page.Host, StringComparison.OrdinalIgnoreCase)
++        && uri.Port == page.Port
++        && string.IsNullOrEmpty(uri.UserInfo);
++}
++
++/// <summary>
++/// Lets the Sales tab take focus once per call when it starts ringing (incoming) or dialing (outgoing). Thread-safe.
++/// A key may switch again after <see cref="RepeatAfter"/>: phone-app calls are keyed by number, and a declined
++/// call may never send the message that would clear its key.
++/// </summary>
++public sealed class SalesAutoSwitchGate
++{
++    private const int MaxCalls = 64;
++    public static readonly TimeSpan RepeatAfter = TimeSpan.FromSeconds(60);
++    private readonly Dictionary<string, DateTime> seen = new(StringComparer.Ordinal);
++    private readonly Queue<string> order = new();
++    private readonly Lock gate = new();
++
++    public static bool IsCallStart(CallingPhoneCallStatus status) =>
++        status is CallingPhoneCallStatus.Incoming or CallingPhoneCallStatus.Dialing;
++
++    public bool ShouldSwitch(bool enabled, string? callKey, CallingPhoneCallStatus status, DateTime? now = null)
++    {
++        if (!enabled || string.IsNullOrEmpty(callKey) || !IsCallStart(status))
++            return false;
++
++        var time = now ?? DateTime.UtcNow;
++        lock (gate)
++        {
++            if (seen.TryGetValue(callKey, out var last))
++            {
++                if (time - last < RepeatAfter)
++                    return false;
++            }
++            else
++            {
++                order.Enqueue(callKey);
++            }
++            seen[callKey] = time;
++            while (order.Count > MaxCalls)
++                seen.Remove(order.Dequeue());
++            return true;
++        }
++    }
++
++    /// <summary>Lets a reused key (phone-app calls are keyed by number) switch again on the next call.</summary>
++    public void Forget(string callKey)
++    {
++        lock (gate)
++        {
++            // Keep the key in the trim queue (no duplicate entries); just mark it as expired.
++            if (seen.ContainsKey(callKey))
++                seen[callKey] = DateTime.MinValue;
++        }
++    }
++}
+diff --git a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+index 9e9ae3f..5809446 100644
+--- a/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
++++ b/src/Sefirah/ViewModels/Settings/GeneralViewModel.cs
+@@ -140,7 +140,8 @@ public sealed partial class GeneralViewModel : BaseViewModel
+         { StartScreen.CallsDialer, "Calls – dialer" },
+         { StartScreen.CallsHistory, "Calls – history" },
+         { StartScreen.Messages, "Messages" },
+-        { StartScreen.Apps, "Apps" }
++        { StartScreen.Apps, "Apps" },
++        { StartScreen.Sales, "Sales" }
+     };
+ 
+     private string selectedStartScreen;
+@@ -208,6 +209,19 @@ public sealed partial class GeneralViewModel : BaseViewModel
+         }
+     }
+ 
++    public bool SwitchToSalesOnCalls
++    {
++        get => UserSettingsService.GeneralSettingsService.SwitchToSalesOnCalls;
++        set
++        {
++            if (value != UserSettingsService.GeneralSettingsService.SwitchToSalesOnCalls)
++            {
++                UserSettingsService.GeneralSettingsService.SwitchToSalesOnCalls = value;
++                OnPropertyChanged();
++            }
++        }
++    }
++
+     public string CallCockpitUrl
+     {
+         get => UserSettingsService.GeneralSettingsService.CallCockpitUrl;
+diff --git a/src/Sefirah/Views/MainPage.xaml b/src/Sefirah/Views/MainPage.xaml
+index c3f56ad..3de8dfa 100644
+--- a/src/Sefirah/Views/MainPage.xaml
++++ b/src/Sefirah/Views/MainPage.xaml
+@@ -400,6 +400,14 @@
+                                 <FontIcon Glyph="&#xED35;" />
+                             </NavigationViewItem.Icon>
+                         </NavigationViewItem>
++                        <NavigationViewItem
++                            x:Name="SalesNavigationItem"
++                            Content="{helpers:ResourceString Name=Sales}"
++                            Tag="Sales">
++                            <NavigationViewItem.Icon>
++                                <FontIcon Glyph="&#xE821;" />
++                            </NavigationViewItem.Icon>
++                        </NavigationViewItem>
+                     </NavigationView.MenuItems>
+ 
+                     <NavigationView.FooterMenuItems>
+diff --git a/src/Sefirah/Views/MainPage.xaml.cs b/src/Sefirah/Views/MainPage.xaml.cs
+index 026c14a..11a10c5 100644
+--- a/src/Sefirah/Views/MainPage.xaml.cs
++++ b/src/Sefirah/Views/MainPage.xaml.cs
+@@ -1,4 +1,5 @@
+ using Sefirah.Data.Models;
++using Sefirah.Services;
+ using Sefirah.ViewModels;
+ using Sefirah.ViewModels.Settings;
+ using Windows.ApplicationModel.DataTransfer;
+@@ -26,7 +27,8 @@ public sealed partial class MainPage : Page
+         { "Settings", typeof(SettingsPage) },
+         { "Calls", typeof(CallsPage) },
+         { "Messages", typeof(MessagesPage) },
+-        { "Apps", typeof(AppsPage) }
++        { "Apps", typeof(AppsPage) },
++        { "Sales", typeof(SalesPage) }
+     };
+ 
+     public MainPage()
+@@ -34,6 +36,8 @@ public sealed partial class MainPage : Page
+         InitializeComponent();
+         ViewModel = Ioc.Default.GetRequiredService<MainPageViewModel>();
+         DevicesViewModel = Ioc.Default.GetRequiredService<DevicesViewModel>();
++        // Starts listening for calls so the Sales tab can take focus (mod 0017).
++        Ioc.Default.GetRequiredService<SalesTabSwitcher>();
+         Loaded += MainPage_Loaded;
+     }
+ 
+@@ -140,9 +144,11 @@ public sealed partial class MainPage : Page
+             StartScreen.CallsDialer or StartScreen.CallsHistory => "Calls",
+             StartScreen.Messages => "Messages",
+             StartScreen.Apps => "Apps",
++            StartScreen.Sales => "Sales",
+             _ => ApplicationData.Current.LocalSettings.Values[Constants.LocalSettings.MainNavigationSelection] as string
+         };
+-        var page = ViewModel.Device is not null && savedPage is not null && Pages.ContainsKey(savedPage)
++        // Sales does not need a connected phone.
++        var page = (ViewModel.Device is not null || savedPage == "Sales") && savedPage is not null && Pages.ContainsKey(savedPage)
+             ? savedPage
+             : "Settings";
+ 
+@@ -176,6 +182,7 @@ public sealed partial class MainPage : Page
+             "Calls" => CallsNavigationItem,
+             "Messages" => MessagesNavigationItem,
+             "Apps" => AppsNavigationItem,
++            "Sales" => SalesNavigationItem,
+             "Settings" => MainNavigationView.SettingsItem,
+             _ => MainNavigationView.SelectedItem
+         };
+diff --git a/src/Sefirah/Views/SalesPage.xaml b/src/Sefirah/Views/SalesPage.xaml
+new file mode 100644
+index 0000000..6313020
+--- /dev/null
++++ b/src/Sefirah/Views/SalesPage.xaml
+@@ -0,0 +1,57 @@
++<Page
++    x:Class="Sefirah.Views.SalesPage"
++    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
++    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
++    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
++    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
++    Background="Transparent"
++    NavigationCacheMode="Required"
++    mc:Ignorable="d">
++
++    <Grid>
++        <!--  WebView2 with the Call Cockpit is added from code (Windows only).  -->
++        <Grid x:Name="WebViewHost" />
++
++        <StackPanel
++            x:Name="UnavailablePanel"
++            MaxWidth="560"
++            Padding="24"
++            HorizontalAlignment="Center"
++            VerticalAlignment="Center"
++            Spacing="12"
++            Visibility="Collapsed">
++            <FontIcon
++                HorizontalAlignment="Left"
++                FontSize="32"
++                Glyph="&#xE7BA;" />
++            <TextBlock
++                x:Name="UnavailableTitle"
++                FontSize="20"
++                FontWeight="SemiBold"
++                Text="Call Cockpit neběží"
++                TextWrapping="Wrap" />
++            <TextBlock
++                x:Name="UnavailableDetail"
++                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
++                TextWrapping="Wrap" />
++            <TextBlock Text="Spusť Call Cockpit souborem:" TextWrapping="Wrap" />
++            <TextBlock
++                x:Name="StartScriptPath"
++                FontFamily="Consolas"
++                IsTextSelectionEnabled="True"
++                TextWrapping="Wrap" />
++            <StackPanel Orientation="Horizontal" Spacing="8">
++                <Button
++                    Click="Retry_Click"
++                    Content="Zkusit znovu"
++                    Style="{StaticResource AccentButtonStyle}" />
++                <Button Click="OpenFolder_Click" Content="Otevřít složku" />
++                <Button
++                    x:Name="OpenInBrowserButton"
++                    Click="OpenInBrowser_Click"
++                    Content="Otevřít v prohlížeči"
++                    Visibility="Collapsed" />
++            </StackPanel>
++        </StackPanel>
++    </Grid>
++</Page>
+diff --git a/src/Sefirah/Views/SalesPage.xaml.cs b/src/Sefirah/Views/SalesPage.xaml.cs
+new file mode 100644
+index 0000000..d892e30
+--- /dev/null
++++ b/src/Sefirah/Views/SalesPage.xaml.cs
+@@ -0,0 +1,194 @@
++using Sefirah.Utils;
++using Windows.System;
++#if WINDOWS
++using Microsoft.Web.WebView2.Core;
++#endif
++
++namespace Sefirah.Views;
++
++/// <summary>
++/// Sales tab: the local Call Cockpit page in a WebView2 (mod 0017). The page is cached
++/// (NavigationCacheMode.Required), so the cockpit keeps running across tab switches.
++/// </summary>
++public sealed partial class SalesPage : Page
++{
++    private readonly IGeneralSettingsService settings = Ioc.Default.GetRequiredService<IUserSettingsService>().GeneralSettingsService;
++    private Uri? pageUri;
++#if WINDOWS
++    private WebView2? webView;
++    private readonly HashSet<ulong> cancelledNavigations = [];
++#endif
++
++    public SalesPage()
++    {
++        InitializeComponent();
++        StartScriptPath.Text = SalesCockpit.StartScript;
++        Loaded += SalesPage_Loaded;
++    }
++
++    private void SalesPage_Loaded(object sender, RoutedEventArgs e)
++    {
++        var uri = SalesCockpit.PageUri(settings.CallCockpitUrl);
++        // Coming back to the cached tab: keep the running page unless the URL changed or it failed.
++        if (uri is not null && uri == pageUri && UnavailablePanel.Visibility == Visibility.Collapsed)
++            return;
++        Load(uri);
++    }
++
++    private void Load(Uri? uri)
++    {
++        pageUri = uri;
++        if (uri is null)
++        {
++            ShowUnavailable("Neplatná adresa Call Cockpitu",
++                "Nastavení → General → Call Cockpit URL musí být adresa http://127.0.0.1 nebo http://localhost.");
++            return;
++        }
++
++#if WINDOWS
++        UnavailablePanel.Visibility = Visibility.Collapsed;
++        if (webView is null)
++        {
++            webView = new WebView2();
++            webView.CoreWebView2Initialized += WebView_CoreWebView2Initialized;
++            webView.NavigationStarting += WebView_NavigationStarting;
++            webView.NavigationCompleted += WebView_NavigationCompleted;
++            WebViewHost.Children.Add(webView);
++        }
++
++        webView.Visibility = Visibility.Visible;
++        if (webView.CoreWebView2 is not null)
++            webView.CoreWebView2.Navigate(uri.AbsoluteUri);
++        else
++            webView.Source = uri;
++#else
++        ShowUnavailable("Call Cockpit se otevře v prohlížeči",
++            "Vložený prohlížeč (WebView2) není v této verzi Sefirah k dispozici.", showBrowser: true);
++#endif
++    }
++
++    private void ShowUnavailable(string title, string detail, bool showBrowser = false)
++    {
++#if WINDOWS
++        if (webView is not null)
++            webView.Visibility = Visibility.Collapsed;
++#endif
++        UnavailableTitle.Text = title;
++        UnavailableDetail.Text = detail;
++        OpenInBrowserButton.Visibility = showBrowser && pageUri is not null ? Visibility.Visible : Visibility.Collapsed;
++        UnavailablePanel.Visibility = Visibility.Visible;
++    }
++
++    private void Retry_Click(object sender, RoutedEventArgs e) => Load(SalesCockpit.PageUri(settings.CallCockpitUrl));
++
++    private async void OpenFolder_Click(object sender, RoutedEventArgs e)
++    {
++        try
++        {
++            var folder = Path.GetDirectoryName(SalesCockpit.StartScript)!;
++#if WINDOWS
++            await Launcher.LaunchFolderPathAsync(folder);
++#else
++            await Launcher.LaunchUriAsync(new Uri(folder));
++#endif
++        }
++        catch (Exception)
++        {
++            // The path stays visible and selectable in the panel.
++        }
++    }
++
++    private async void OpenInBrowser_Click(object sender, RoutedEventArgs e)
++    {
++        if (pageUri is not null)
++            await Launcher.LaunchUriAsync(pageUri);
++    }
++
++    /// <summary>tel:/sms: go to Sefirah's dialer / SMS draft, other web pages to the default browser.</summary>
++    private void Route(CockpitLinkAction action, string target)
++    {
++        switch (action)
++        {
++            case CockpitLinkAction.Telephony:
++                DispatcherQueue.TryEnqueue(() => App.OpenExternalLink(target));
++                break;
++            case CockpitLinkAction.Browser when Uri.TryCreate(target, UriKind.Absolute, out var uri):
++                DispatcherQueue.TryEnqueue(async () =>
++                {
++                    try { await Launcher.LaunchUriAsync(uri); }
++                    catch (Exception) { }
++                });
++                break;
++        }
++    }
++
++#if WINDOWS
++    private void WebView_CoreWebView2Initialized(WebView2 sender, CoreWebView2InitializedEventArgs args)
++    {
++        if (args.Exception is not null)
++        {
++            ShowUnavailable("WebView2 se nespustil", args.Exception.Message);
++            // A WebView2 that failed to start cannot be reused: Retry builds a new one.
++            WebViewHost.Children.Remove(sender);
++            webView = null;
++            try { sender.Close(); } catch (Exception) { }
++            return;
++        }
++
++        sender.CoreWebView2.NewWindowRequested += CoreWebView2_NewWindowRequested;
++        sender.CoreWebView2.LaunchingExternalUriScheme += CoreWebView2_LaunchingExternalUriScheme;
++        sender.CoreWebView2.FrameNavigationStarting += CoreWebView2_FrameNavigationStarting;
++#if !DEBUG
++        sender.CoreWebView2.Settings.AreDevToolsEnabled = false;
++        sender.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = false;
++#endif
++    }
++
++    private void WebView_NavigationStarting(WebView2 sender, CoreWebView2NavigationStartingEventArgs args)
++    {
++        var action = pageUri is null ? CockpitLinkAction.Block : SalesCockpit.Classify(args.Uri, pageUri);
++        if (action is CockpitLinkAction.Allow)
++            return;
++
++        args.Cancel = true;
++        cancelledNavigations.Add(args.NavigationId);
++        // Only a click may dial or open the browser; script-started navigations are just cancelled.
++        if (args.IsUserInitiated)
++            Route(action, args.Uri);
++    }
++
++    private void CoreWebView2_FrameNavigationStarting(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
++    {
++        // Frames may only show cockpit pages; nothing is routed out of a frame.
++        if (pageUri is null || SalesCockpit.Classify(args.Uri, pageUri) is not CockpitLinkAction.Allow)
++            args.Cancel = true;
++    }
++
++    private void CoreWebView2_NewWindowRequested(CoreWebView2 sender, CoreWebView2NewWindowRequestedEventArgs args)
++    {
++        // Never open a second WebView window.
++        args.Handled = true;
++        if (pageUri is not null && args.IsUserInitiated)
++            Route(SalesCockpit.Classify(args.Uri, pageUri, newWindow: true), args.Uri);
++    }
++
++    private void CoreWebView2_LaunchingExternalUriScheme(CoreWebView2 sender, CoreWebView2LaunchingExternalUriSchemeEventArgs args)
++    {
++        // Backup for schemes that skip NavigationStarting; no external app is launched from the WebView.
++        args.Cancel = true;
++        if (pageUri is not null && args.IsUserInitiated)
++            Route(SalesCockpit.Classify(args.Uri, pageUri), args.Uri);
++    }
++
++    private void WebView_NavigationCompleted(WebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
++    {
++        // Links routed out of the WebView end as cancelled navigations; only a failed cockpit load shows the panel.
++        if (cancelledNavigations.Remove(args.NavigationId) || args.IsSuccess
++            || args.WebErrorStatus is CoreWebView2WebErrorStatus.OperationCanceled)
++            return;
++
++        ShowUnavailable("Call Cockpit neběží",
++            $"Stránku {pageUri?.AbsoluteUri} se nepodařilo načíst ({args.WebErrorStatus}).");
++    }
++#endif
++}
+diff --git a/src/Sefirah/Views/Settings/GeneralPage.xaml b/src/Sefirah/Views/Settings/GeneralPage.xaml
+index 8d02a5a..892e28b 100644
+--- a/src/Sefirah/Views/Settings/GeneralPage.xaml
++++ b/src/Sefirah/Views/Settings/GeneralPage.xaml
+@@ -100,6 +100,13 @@
+                     <TextBox MinWidth="300" Text="{x:Bind ViewModel.CallCockpitUrl, Mode=TwoWay}" />
+                 </wuc:SettingsCard>
+ 
++                <wuc:SettingsCard Description="When a call starts ringing or dialing, show the Sales tab (once per call)" Header="Switch to Sales on calls">
++                    <wuc:SettingsCard.HeaderIcon>
++                        <FontIcon Glyph="&#xE821;" />
++                    </wuc:SettingsCard.HeaderIcon>
++                    <ToggleSwitch IsOn="{x:Bind ViewModel.SwitchToSalesOnCalls, Mode=TwoWay}" />
++                </wuc:SettingsCard>
++
+                 <!--  Google Contacts (F12): off until configured; saving always needs confirmation  -->
+                 <wuc:SettingsCard Description="{x:Bind ViewModel.GoogleContactsStatus, Mode=OneWay}" Header="Ukládat klienty do Google Contacts">
+                     <wuc:SettingsCard.HeaderIcon>
