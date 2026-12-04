@@ -34,6 +34,10 @@ public static class SalesCockpit
         return new Uri(uri.GetLeftPart(UriPartial.Authority) + PagePath);
     }
 
+    /// <summary>Cockpit page in Sefirah's look: transparent background, app theme and accent colour (RRGGBB) as query parameters.</summary>
+    public static Uri EmbedUri(Uri page, bool dark, byte r, byte g, byte b) =>
+        new(page.GetLeftPart(UriPartial.Path) + $"?host=sefirah&theme={(dark ? "dark" : "light")}&accent={r:X2}{g:X2}{b:X2}");
+
     /// <summary>Decides where a link goes. A new window never opens inside Sefirah, so same-origin pages go to the browser then.</summary>
     public static CockpitLinkAction Classify(string? target, Uri page, bool newWindow = false)
     {

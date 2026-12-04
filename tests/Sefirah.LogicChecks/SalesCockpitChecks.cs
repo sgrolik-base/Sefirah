@@ -12,6 +12,13 @@ static class SalesCockpitChecks
                      "http://user@127.0.0.1/", "http://192.168.1.5:8787/", "file:///C:/x", "", null })
             check("cockpit page rejected for " + (bad ?? "null"), SalesCockpit.PageUri(bad) is null);
 
+        var embedPage = new Uri("http://127.0.0.1:8787/cockpit");
+        check("embed URL dark + accent", SalesCockpit.EmbedUri(embedPage, dark: true, 0xDB, 0x9E, 0xE5).AbsoluteUri
+            == "http://127.0.0.1:8787/cockpit?host=sefirah&theme=dark&accent=DB9EE5");
+        check("embed URL light pads hex", SalesCockpit.EmbedUri(embedPage, dark: false, 0x00, 0x5F, 0x0A).AbsoluteUri
+            == "http://127.0.0.1:8787/cockpit?host=sefirah&theme=light&accent=005F0A");
+        check("embed URL stays same origin", SalesCockpit.Classify(SalesCockpit.EmbedUri(embedPage, true, 1, 2, 3).AbsoluteUri, embedPage) == CockpitLinkAction.Allow);
+
         var page = new Uri("http://127.0.0.1:8787/cockpit");
         check("same origin stays", SalesCockpit.Classify("http://127.0.0.1:8787/cockpit?slug=abc", page) == CockpitLinkAction.Allow);
         check("same origin new window goes to browser", SalesCockpit.Classify("http://127.0.0.1:8787/x", page, newWindow: true) == CockpitLinkAction.Browser);

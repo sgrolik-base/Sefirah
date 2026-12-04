@@ -24,6 +24,14 @@ public sealed partial class SalesPage : Page
         InitializeComponent();
         StartScriptPath.Text = SalesCockpit.StartScript;
         Loaded += SalesPage_Loaded;
+#if WINDOWS
+        // Cockpit follows Sefirah's light/dark theme: reload it in the new look.
+        ActualThemeChanged += (_, _) =>
+        {
+            if (pageUri is not null && UnavailablePanel.Visibility == Visibility.Collapsed)
+                Load(pageUri);
+        };
+#endif
     }
 
     private void SalesPage_Loaded(object sender, RoutedEventArgs e)
@@ -49,7 +57,8 @@ public sealed partial class SalesPage : Page
         UnavailablePanel.Visibility = Visibility.Collapsed;
         if (webView is null)
         {
-            webView = new WebView2();
+            // Transparent so Sefirah's Mica shows through, like the other tabs.
+            webView = new WebView2 { DefaultBackgroundColor = Microsoft.UI.Colors.Transparent };
             webView.CoreWebView2Initialized += WebView_CoreWebView2Initialized;
             webView.NavigationStarting += WebView_NavigationStarting;
             webView.NavigationCompleted += WebView_NavigationCompleted;
@@ -57,10 +66,11 @@ public sealed partial class SalesPage : Page
         }
 
         webView.Visibility = Visibility.Visible;
+        var target = EmbedTarget(uri);
         if (webView.CoreWebView2 is not null)
-            webView.CoreWebView2.Navigate(uri.AbsoluteUri);
+            webView.CoreWebView2.Navigate(target.AbsoluteUri);
         else
-            webView.Source = uri;
+            webView.Source = target;
 #else
         ShowUnavailable("Call Cockpit se otevře v prohlížeči",
             "Vložený prohlížeč (WebView2) není v této verzi Sefirah k dispozici.", showBrowser: true);
@@ -123,6 +133,15 @@ public sealed partial class SalesPage : Page
     }
 
 #if WINDOWS
+    /// <summary>Cockpit URL with Sefirah's theme and the accent shade WinUI uses for it (AccentLight2 dark / AccentDark1 light).</summary>
+    private Uri EmbedTarget(Uri page)
+    {
+        var dark = ActualTheme == ElementTheme.Dark;
+        var accent = new Windows.UI.ViewManagement.UISettings().GetColorValue(
+            dark ? Windows.UI.ViewManagement.UIColorType.AccentLight2 : Windows.UI.ViewManagement.UIColorType.AccentDark1);
+        return SalesCockpit.EmbedUri(page, dark, accent.R, accent.G, accent.B);
+    }
+
     private void WebView_CoreWebView2Initialized(WebView2 sender, CoreWebView2InitializedEventArgs args)
     {
         if (args.Exception is not null)
